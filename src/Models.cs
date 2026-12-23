@@ -31,7 +31,7 @@ namespace OpenConvert
 
         public ConversionOptions()
         {
-            Preset = ConversionPreset.Standard;
+            Preset = ConversionPreset.UltraLight;
             IncludeBookmarks = false;
             OverwriteExisting = false;
             UseCustomOutputDir = false;
@@ -116,48 +116,88 @@ namespace OpenConvert
 
     public static class FileFilterHelper
     {
-        private static readonly string[] SupportedExtensions = new string[] { ".docx", ".doc", ".rtf" };
+        private static readonly string[] SupportedExtensions = new string[]
+        {
+            ".docx", ".doc", ".rtf",
+            ".xlsx", ".xls",
+            ".pptx", ".ppt",
+            ".out", ".txt"
+        };
 
-        public static bool IsSupportedFile(string path)
+        public static readonly string[] ImageExtensions = new string[]
+        {
+            ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"
+        };
+
+        public static readonly string[] PdfExtensions = new string[]
+        {
+            ".pdf"
+        };
+
+        public static bool IsExcelFile(string path)
+        {
+            string ext = Path.GetExtension(path ?? string.Empty);
+            return string.Equals(ext, ".xlsx", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ext, ".xls", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsPowerPointFile(string path)
+        {
+            string ext = Path.GetExtension(path ?? string.Empty);
+            return string.Equals(ext, ".pptx", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ext, ".ppt", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsImageFile(string path)
+        {
+            return HasExtension(path, ImageExtensions);
+        }
+
+        public static bool IsPdfFile(string path)
+        {
+            return HasExtension(path, PdfExtensions);
+        }
+
+        private static bool HasExtension(string path, string[] allowedExtensions)
         {
             if (string.IsNullOrEmpty(path))
             {
                 return false;
             }
-
             string name = Path.GetFileName(path);
-            if (string.IsNullOrEmpty(name))
+            if (string.IsNullOrEmpty(name) || name.StartsWith("~$", StringComparison.Ordinal))
             {
                 return false;
             }
-
-            // Word 임시 잠금 파일 제외
-            if (name.StartsWith("~$", StringComparison.Ordinal))
-            {
-                return false;
-            }
-
             string ext = Path.GetExtension(name);
             if (string.IsNullOrEmpty(ext))
             {
                 return false;
             }
-
-            for (int i = 0; i < SupportedExtensions.Length; i++)
+            for (int i = 0; i < allowedExtensions.Length; i++)
             {
-                if (string.Equals(ext, SupportedExtensions[i], StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(ext, allowedExtensions[i], StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
             }
-
             return false;
+        }
+
+        public static bool IsSupportedFile(string path)
+        {
+            return HasExtension(path, SupportedExtensions);
         }
 
         public static List<string> CollectInputFiles(IEnumerable<string> inputs, bool includeSubfolders)
         {
+            return CollectFilesByExtensions(inputs, SupportedExtensions, includeSubfolders);
+        }
+
+        public static List<string> CollectFilesByExtensions(IEnumerable<string> inputs, string[] allowedExtensions, bool includeSubfolders)
+        {
             List<string> results = new List<string>();
-            if (inputs == null)
+            if (inputs == null || allowedExtensions == null || allowedExtensions.Length == 0)
             {
                 return results;
             }
@@ -174,18 +214,18 @@ namespace OpenConvert
                 string path = rawPath.Trim();
                 if (File.Exists(path))
                 {
-                    AddIfValid(path, seen, results);
+                    AddIfValid(path, allowedExtensions, seen, results);
                 }
                 else if (Directory.Exists(path))
                 {
-                    CollectFromDirectory(path, includeSubfolders, seen, results);
+                    CollectFromDirectory(path, allowedExtensions, includeSubfolders, seen, results);
                 }
             }
 
             return results;
         }
 
-        private static void CollectFromDirectory(string dir, bool includeSubfolders, HashSet<string> seen, List<string> results)
+        private static void CollectFromDirectory(string dir, string[] allowedExtensions, bool includeSubfolders, HashSet<string> seen, List<string> results)
         {
             try
             {
@@ -193,7 +233,7 @@ namespace OpenConvert
                 Array.Sort(files, StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < files.Length; i++)
                 {
-                    AddIfValid(files[i], seen, results);
+                    AddIfValid(files[i], allowedExtensions, seen, results);
                 }
             }
             catch
@@ -212,7 +252,7 @@ namespace OpenConvert
                 Array.Sort(subDirs, StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < subDirs.Length; i++)
                 {
-                    CollectFromDirectory(subDirs[i], true, seen, results);
+                    CollectFromDirectory(subDirs[i], allowedExtensions, true, seen, results);
                 }
             }
             catch
@@ -220,9 +260,9 @@ namespace OpenConvert
             }
         }
 
-        private static void AddIfValid(string path, HashSet<string> seen, List<string> results)
+        private static void AddIfValid(string path, string[] allowedExtensions, HashSet<string> seen, List<string> results)
         {
-            if (!IsSupportedFile(path))
+            if (!HasExtension(path, allowedExtensions))
             {
                 return;
             }
@@ -241,6 +281,128 @@ namespace OpenConvert
             {
                 results.Add(fullPath);
             }
+        }
+
+        public static string ResolveOutputPath(string targetDir, string baseName, string extension, bool overwriteExisting)
+        {
+            if (string.IsNullOrEmpty(targetDir))
+            {
+                targetDir = Environment.CurrentDirectory;
+            }
+            if (string.IsNullOrEmpty(baseName))
+            {
+                baseName = "output";
+            }
+            if (string.IsNullOrEmpty(extension))
+            {
+                extension = ".pdf";
+            }
+            if (!extension.StartsWith(".", StringComparison.Ordinal))
+            {
+                extension = "." + extension;
+            }
+
+            string candidate = Path.Combine(targetDir, baseName + extension);
+            if (overwriteExisting || !File.Exists(candidate))
+            {
+                return candidate;
+            }
+
+            int index = 1;
+            while (true)
+            {
+                string numbered = Path.Combine(targetDir, baseName + "_" + index.ToString(CultureInfo.InvariantCulture) + extension);
+                if (!File.Exists(numbered))
+                {
+                    return numbered;
+                }
+                index++;
+            }
+        }
+
+        // 페이지 범위 문자열("1-3, 5, 8-10")을 1-based 페이지 번호 목록으로 파싱
+        public static bool TryParsePageRanges(string spec, int totalPages, out List<int> pages, out string errorMessage)
+        {
+            pages = new List<int>();
+            errorMessage = string.Empty;
+
+            if (totalPages <= 0)
+            {
+                errorMessage = "PDF 페이지 정보를 확인할 수 없습니다.";
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(spec) || spec.Trim().Length == 0)
+            {
+                for (int p = 1; p <= totalPages; p++)
+                {
+                    pages.Add(p);
+                }
+                return true;
+            }
+
+            string[] tokens = spec.Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length == 0)
+            {
+                errorMessage = "페이지 범위를 입력하십시오. (예: 1-3, 5, 8-10)";
+                return false;
+            }
+
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string tok = tokens[i].Trim();
+                if (tok.Length == 0)
+                {
+                    continue;
+                }
+
+                int dash = tok.IndexOf('-');
+                if (dash >= 0)
+                {
+                    string left = tok.Substring(0, dash).Trim();
+                    string right = tok.Substring(dash + 1).Trim();
+                    int startPage;
+                    int endPage;
+                    if (!int.TryParse(left, NumberStyles.Integer, CultureInfo.InvariantCulture, out startPage)
+                        || !int.TryParse(right, NumberStyles.Integer, CultureInfo.InvariantCulture, out endPage))
+                    {
+                        errorMessage = "페이지 범위 형식이 올바르지 않습니다: " + tok;
+                        return false;
+                    }
+                    if (startPage < 1 || endPage < startPage || endPage > totalPages)
+                    {
+                        errorMessage = "페이지 번호는 1부터 " + totalPages.ToString(CultureInfo.InvariantCulture) + " 사이여야 합니다: " + tok;
+                        return false;
+                    }
+                    for (int p = startPage; p <= endPage; p++)
+                    {
+                        pages.Add(p);
+                    }
+                }
+                else
+                {
+                    int single;
+                    if (!int.TryParse(tok, NumberStyles.Integer, CultureInfo.InvariantCulture, out single))
+                    {
+                        errorMessage = "페이지 번호 형식이 올바르지 않습니다: " + tok;
+                        return false;
+                    }
+                    if (single < 1 || single > totalPages)
+                    {
+                        errorMessage = "페이지 번호는 1부터 " + totalPages.ToString(CultureInfo.InvariantCulture) + " 사이여야 합니다: " + tok;
+                        return false;
+                    }
+                    pages.Add(single);
+                }
+            }
+
+            if (pages.Count == 0)
+            {
+                errorMessage = "추출할 페이지가 없습니다.";
+                return false;
+            }
+
+            return true;
         }
 
         public static string ResolveOutputPdfPath(string sourcePath, ConversionOptions options)
@@ -383,11 +545,11 @@ namespace OpenConvert
             switch (preset)
             {
                 case ConversionPreset.UltraLight:
-                    return "초고속 직접 엔진 · 최소 용량 · 이미지 1200px";
+                    return "자체 초고속 엔진 · 최소 용량 (이미지·복합 서식은 Word 경량 전환)";
                 case ConversionPreset.Standard:
-                    return "초고속 직접 엔진 · 용량 균형 · 이미지 1600px";
+                    return "MS Word 서식 유지 · 경량 PDF · 대형 이미지 1600px";
                 case ConversionPreset.HighQuality:
-                    return "MS Word 원본 서식 · 인쇄용 · 이미지 유지";
+                    return "MS Word 원본 서식 · 인쇄용 · 이미지 원본 유지";
                 default:
                     return string.Empty;
             }

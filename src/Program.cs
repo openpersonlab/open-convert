@@ -8,7 +8,8 @@ namespace OpenConvert
     internal static class Program
     {
         public const string AppName = "열린변환";
-        public const string AppVersion = "v1.0";
+        public const string AppVersion = "v2.0";
+        public const string BrandName = "열린사람 랩";
 
         private static readonly IntPtr DpiAwarenessContextPerMonitorAwareV2 = new IntPtr(-4);
 
@@ -76,9 +77,16 @@ namespace OpenConvert
                 }
             };
 
-            using (MainForm form = new MainForm(args))
+            try
             {
-                Application.Run(form);
+                using (MainForm form = new MainForm(args))
+                {
+                    Application.Run(form);
+                }
+            }
+            finally
+            {
+                PdfiumEngine.Shutdown();
             }
         }
 

@@ -1,4 +1,5 @@
 dist/
+third_party/
 *.exe
 *.ico
 *.pdb

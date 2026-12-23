@@ -22,17 +22,53 @@ namespace OpenConvert
         private const int WdExportCreateNoBookmarks = 0;
         private const int WdExportCreateHeadingBookmarks = 1;
         private const int MsoAutomationSecurityForceDisable = 3;
+        private const int XlTypePdf = 0;
+        private const int XlQualityStandard = 0;
+        private const int XlQualityMinimum = 1;
+        private const int PpAlertsNone = 1;
+        private const int PpSaveAsPdf = 32;
+        private const int MsoTrue = -1;
+        private const int MsoFalse = 0;
+        private const int MsoTriStateMixed = -2;
 
         public static bool IsWordInstalled()
         {
+            return IsProgIdInstalled("Word.Application");
+        }
+
+        public static bool IsExcelInstalled()
+        {
+            return IsProgIdInstalled("Excel.Application");
+        }
+
+        public static bool IsPowerPointInstalled()
+        {
+            return IsProgIdInstalled("PowerPoint.Application");
+        }
+
+        private static bool IsProgIdInstalled(string progId)
+        {
             try
             {
-                return Type.GetTypeFromProgID("Word.Application") != null;
+                return Type.GetTypeFromProgID(progId) != null;
             }
             catch
             {
                 return false;
             }
+        }
+
+        public static string GetOfficeStatusLabel()
+        {
+            List<string> apps = new List<string>();
+            if (IsWordInstalled()) apps.Add("Word");
+            if (IsExcelInstalled()) apps.Add("Excel");
+            if (IsPowerPointInstalled()) apps.Add("PPT");
+            if (apps.Count == 0)
+            {
+                return "자체 엔진 전용 (MS Office 미설치)";
+            }
+            return "자체 엔진 + " + string.Join("·", apps.ToArray()) + " 연동";
         }
 
         public static string GetWordStatusLabel()
@@ -154,6 +190,10 @@ namespace OpenConvert
             bool cancelled = false;
             object wordApp = null;
             object documents = null;
+            object excelApp = null;
+            object workbooks = null;
+            object pptApp = null;
+            object presentations = null;
             string batchTempRoot = Path.Combine(Path.GetTempPath(), "OpenConvert_" + Guid.NewGuid().ToString("N"));
             object outputPathLock = new object();
 
@@ -163,10 +203,22 @@ namespace OpenConvert
 
                 List<int> fastIndices = new List<int>();
                 List<int> wordIndices = new List<int>();
+                List<int> excelIndices = new List<int>();
+                List<int> pptIndices = new List<int>();
 
                 for (int i = 0; i < items.Count; i++)
                 {
-                    if (FastDocxPdfEngine.IsEligibleCandidate(items[i].SourcePath, options))
+                    string src = items[i].SourcePath;
+                    if (FileFilterHelper.IsExcelFile(src))
+                    {
+                        excelIndices.Add(i);
+                    }
+                    else if (FileFilterHelper.IsPowerPointFile(src))
+                    {
+                        pptIndices.Add(i);
+                    }
+                    else if (FastTextReportPdfEngine.IsSupportedReportText(src)
+                        || FastDocxPdfEngine.IsEligibleCandidate(src, options))
                     {
                         fastIndices.Add(i);
                     }
@@ -176,7 +228,7 @@ namespace OpenConvert
                     }
                 }
 
-                // 1단계: 순수 텍스트·표 .docx 초고속 직접 엔진 (멀티코어 병렬 처리, Word 미실행)
+                // 1단계: 순수 텍스트·표 .docx 및 .out/.txt 초고속 직접 엔진 (멀티코어 병렬 처리, Office 미실행)
                 if (fastIndices.Count > 0)
                 {
                     List<int> fallbackToWord = new List<int>();
@@ -199,112 +251,169 @@ namespace OpenConvert
                     if (fastCancelled)
                     {
                         cancelled = true;
-                        for (int k = 0; k < wordIndices.Count; k++)
-                        {
-                            int wi = wordIndices[k];
-                            if (items[wi].Status == QueueItemStatus.Waiting)
-                            {
-                                items[wi].Status = QueueItemStatus.Stopped;
-                                items[wi].Note = "사용자 요청으로 중지됨";
-                                NotifyUpdated(onItemUpdated, wi, items[wi]);
-                            }
-                        }
+                        MarkRemainingStopped(items, wordIndices, 0, onItemUpdated);
+                        MarkRemainingStopped(items, excelIndices, 0, onItemUpdated);
+                        MarkRemainingStopped(items, pptIndices, 0, onItemUpdated);
                         return true;
                     }
                 }
 
-                // 2단계: 이미지·도형·수식 .docx, .doc, .rtf, 고화질 프리셋 -> 단일 Word COM 재사용
-                if (wordIndices.Count == 0)
+                // 2단계: Word COM 단일 인스턴스 재사용
+                if (wordIndices.Count > 0)
                 {
-                    return false;
-                }
-
-                Type wordType = Type.GetTypeFromProgID("Word.Application");
-                if (wordType == null)
-                {
-                    throw new InvalidOperationException("Microsoft Word가 설치되어 있지 않습니다. 이미지·복합 서식 문서 또는 고화질 프리셋에는 MS Word가 필요합니다.");
-                }
-
-                WordSession session = CreateWordSessionWithRetry(wordType);
-                wordApp = session.App;
-                documents = session.Documents;
-
-                for (int w = 0; w < wordIndices.Count; w++)
-                {
-                    int i = wordIndices[w];
-                    QueueItem item = items[i];
-
-                    if (isCancelRequested != null && isCancelRequested())
+                    Type wordType = Type.GetTypeFromProgID("Word.Application");
+                    if (wordType == null)
                     {
-                        cancelled = true;
-                        for (int j = w; j < wordIndices.Count; j++)
-                        {
-                            int rem = wordIndices[j];
-                            if (items[rem].Status == QueueItemStatus.Waiting)
-                            {
-                                items[rem].Status = QueueItemStatus.Stopped;
-                                items[rem].Note = "사용자 요청으로 중지됨";
-                                NotifyUpdated(onItemUpdated, rem, items[rem]);
-                            }
-                        }
-                        break;
-                    }
-
-                    item.Status = QueueItemStatus.Converting;
-                    item.Note = string.Empty;
-                    NotifyUpdated(onItemUpdated, i, item);
-
-                    ConversionResult result = ConvertSingleDocument(documents, item.SourcePath, options, batchTempRoot, i, outputPathLock);
-
-                    item.OriginalSize = result.OriginalSize > 0 ? result.OriginalSize : item.OriginalSize;
-                    item.ElapsedMs = result.ElapsedMs;
-                    item.OptimizedImageCount = result.OptimizedImageCount;
-
-                    if (result.Success)
-                    {
-                        item.Status = QueueItemStatus.Completed;
-                        item.OutputPath = result.OutputPath;
-                        item.PdfSize = result.PdfSize;
-                        item.Note = result.OptimizedImageCount > 0
-                            ? "이미지 " + result.OptimizedImageCount.ToString() + "건 경량화"
-                            : string.Empty;
+                        MarkIndicesFailed(items, wordIndices, "Microsoft Word가 설치되어 있지 않습니다.", onItemUpdated);
                     }
                     else
                     {
-                        item.Status = QueueItemStatus.Failed;
-                        item.OutputPath = string.Empty;
-                        item.PdfSize = 0;
-                        item.Note = string.IsNullOrEmpty(result.ErrorMessage) ? "변환 실패" : result.ErrorMessage;
-                    }
+                        WordSession session = CreateWordSessionWithRetry(wordType);
+                        wordApp = session.App;
+                        documents = session.Documents;
 
-                    NotifyUpdated(onItemUpdated, i, item);
+                        for (int w = 0; w < wordIndices.Count; w++)
+                        {
+                            int i = wordIndices[w];
+                            QueueItem item = items[i];
+
+                            if (isCancelRequested != null && isCancelRequested())
+                            {
+                                cancelled = true;
+                                MarkRemainingStopped(items, wordIndices, w, onItemUpdated);
+                                MarkRemainingStopped(items, excelIndices, 0, onItemUpdated);
+                                MarkRemainingStopped(items, pptIndices, 0, onItemUpdated);
+                                return true;
+                            }
+
+                            item.Status = QueueItemStatus.Converting;
+                            item.Note = string.Empty;
+                            NotifyUpdated(onItemUpdated, i, item);
+
+                            ConversionResult result = ConvertSingleDocument(documents, item.SourcePath, options, batchTempRoot, i, outputPathLock);
+                            string modeTag = (options.Preset == ConversionPreset.HighQuality) ? "Word 고화질" : "Word 경량";
+                            string noteOk = result.OptimizedImageCount > 0
+                                ? modeTag + " · 이미지 " + result.OptimizedImageCount.ToString() + "건 경량화"
+                                : modeTag;
+                            ApplyConversionResult(item, result, noteOk);
+                            NotifyUpdated(onItemUpdated, i, item);
+                        }
+                    }
+                }
+
+                // 3단계: Excel COM 단일 인스턴스 재사용 (.xlsx / .xls)
+                if (excelIndices.Count > 0)
+                {
+                    Type excelType = Type.GetTypeFromProgID("Excel.Application");
+                    if (excelType == null)
+                    {
+                        MarkIndicesFailed(items, excelIndices, "Microsoft Excel이 설치되어 있지 않습니다.", onItemUpdated);
+                    }
+                    else
+                    {
+                        ComSession exSession = CreateExcelSessionWithRetry(excelType);
+                        excelApp = exSession.App;
+                        workbooks = exSession.Collection;
+
+                        for (int eIdx = 0; eIdx < excelIndices.Count; eIdx++)
+                        {
+                            int i = excelIndices[eIdx];
+                            QueueItem item = items[i];
+
+                            if (isCancelRequested != null && isCancelRequested())
+                            {
+                                cancelled = true;
+                                MarkRemainingStopped(items, excelIndices, eIdx, onItemUpdated);
+                                MarkRemainingStopped(items, pptIndices, 0, onItemUpdated);
+                                return true;
+                            }
+
+                            item.Status = QueueItemStatus.Converting;
+                            item.Note = "Excel 변환 중";
+                            NotifyUpdated(onItemUpdated, i, item);
+
+                            ConversionResult result = ConvertSingleExcelWorkbook(workbooks, item.SourcePath, options, batchTempRoot, i, outputPathLock);
+                            string noteOk = (options.Preset == ConversionPreset.HighQuality) ? "Excel 고화질" : "Excel 경량";
+                            ApplyConversionResult(item, result, noteOk);
+                            NotifyUpdated(onItemUpdated, i, item);
+                        }
+                    }
+                }
+
+                // 4단계: PowerPoint COM 단일 인스턴스 재사용 (.pptx / .ppt)
+                if (pptIndices.Count > 0)
+                {
+                    Type pptType = Type.GetTypeFromProgID("PowerPoint.Application");
+                    if (pptType == null)
+                    {
+                        MarkIndicesFailed(items, pptIndices, "Microsoft PowerPoint가 설치되어 있지 않습니다.", onItemUpdated);
+                    }
+                    else
+                    {
+                        ComSession pptSession = CreatePowerPointSessionWithRetry(pptType);
+                        pptApp = pptSession.App;
+                        presentations = pptSession.Collection;
+
+                        for (int pIdx = 0; pIdx < pptIndices.Count; pIdx++)
+                        {
+                            int i = pptIndices[pIdx];
+                            QueueItem item = items[i];
+
+                            if (isCancelRequested != null && isCancelRequested())
+                            {
+                                cancelled = true;
+                                MarkRemainingStopped(items, pptIndices, pIdx, onItemUpdated);
+                                return true;
+                            }
+
+                            item.Status = QueueItemStatus.Converting;
+                            item.Note = "PowerPoint 변환 중";
+                            NotifyUpdated(onItemUpdated, i, item);
+
+                            ConversionResult result = ConvertSinglePowerPoint(presentations, item.SourcePath, options, batchTempRoot, i, outputPathLock);
+                            string noteOk = (options.Preset == ConversionPreset.HighQuality) ? "PowerPoint 고화질" : "PowerPoint 경량";
+                            ApplyConversionResult(item, result, noteOk);
+                            NotifyUpdated(onItemUpdated, i, item);
+                        }
+                    }
                 }
             }
             finally
             {
                 ReleaseComQuietly(documents);
                 documents = null;
-
                 if (wordApp != null)
                 {
-                    try
-                    {
-                        ComInvoke(wordApp, "Quit", new object[] { WdDoNotSaveChanges, Type.Missing, Type.Missing });
-                    }
-                    catch
-                    {
-                    }
+                    try { ComInvoke(wordApp, "Quit", new object[] { WdDoNotSaveChanges, Type.Missing, Type.Missing }); } catch { }
                     ReleaseComQuietly(wordApp);
                     wordApp = null;
                 }
 
-                // RCW 정리로 백그라운드 WINWORD.EXE가 즉시 종료되도록 보장
+                ReleaseComQuietly(workbooks);
+                workbooks = null;
+                if (excelApp != null)
+                {
+                    try { ComInvoke(excelApp, "Quit", null); } catch { }
+                    ReleaseComQuietly(excelApp);
+                    excelApp = null;
+                }
+
+                ReleaseComQuietly(presentations);
+                presentations = null;
+                if (pptApp != null)
+                {
+                    try { ComInvoke(pptApp, "Quit", null); } catch { }
+                    ReleaseComQuietly(pptApp);
+                    pptApp = null;
+                }
+
+                // RCW 정리로 백그라운드 Office 프로세스가 즉시 종료되도록 보장 (강제 종료 금지)
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
 
-                // Word 종료 완료 후 배치 임시 루트를 최종 정리
+                // Office 종료 완료 후 배치 임시 루트를 최종 정리
                 DeleteTempDirWithRetry(batchTempRoot, 10, 150);
             }
 
@@ -445,20 +554,41 @@ namespace OpenConvert
                 tempDir = Path.Combine(batchTempRoot, "fast_" + fileIndex.ToString());
                 Directory.CreateDirectory(tempDir);
 
-                string tempInputPath = Path.Combine(tempDir, "input.docx");
+                bool isReportText = FastTextReportPdfEngine.IsSupportedReportText(sourcePath);
+                string ext = Path.GetExtension(sourcePath);
+                if (string.IsNullOrEmpty(ext))
+                {
+                    ext = ".docx";
+                }
+
+                string tempInputPath = Path.Combine(tempDir, "input" + ext);
                 string tempPdfPath = Path.Combine(tempDir, "output.pdf");
 
                 CopyFileAllowingSharedWrite(sourcePath, tempInputPath);
 
-                bool converted = FastDocxPdfEngine.TryConvert(tempInputPath, tempPdfPath, options, isCancelRequested);
+                bool converted = isReportText
+                    ? FastTextReportPdfEngine.TryConvert(tempInputPath, tempPdfPath, options, isCancelRequested)
+                    : FastDocxPdfEngine.TryConvert(tempInputPath, tempPdfPath, options, isCancelRequested);
                 if (!converted)
                 {
+                    if (isReportText)
+                    {
+                        result.Success = false;
+                        result.ErrorMessage = "보고서 텍스트를 변환할 수 없습니다.";
+                        return result;
+                    }
                     needsWordFallback = true;
                     return result;
                 }
 
                 if (!File.Exists(tempPdfPath) || new FileInfo(tempPdfPath).Length <= 0)
                 {
+                    if (isReportText)
+                    {
+                        result.Success = false;
+                        result.ErrorMessage = "PDF 파일이 생성되지 않았습니다.";
+                        return result;
+                    }
                     needsWordFallback = true;
                     return result;
                 }
@@ -484,10 +614,18 @@ namespace OpenConvert
             {
                 result.Stopped = true;
             }
-            catch
+            catch (Exception ex)
             {
-                // 예기치 않은 비표준 OOXML 구조 시 Word COM으로 안전 폴백
-                needsWordFallback = true;
+                if (FastTextReportPdfEngine.IsSupportedReportText(sourcePath))
+                {
+                    result.Success = false;
+                    result.ErrorMessage = FormatComError(ex);
+                }
+                else
+                {
+                    // 예기치 않은 비표준 OOXML 구조 시 Word COM으로 안전 폴백
+                    needsWordFallback = true;
+                }
             }
             finally
             {
@@ -503,6 +641,345 @@ namespace OpenConvert
         {
             public object App;
             public object Documents;
+        }
+
+        private sealed class ComSession
+        {
+            public object App;
+            public object Collection;
+        }
+
+        private static void MarkRemainingStopped(IList<QueueItem> items, List<int> indices, int startPos, Action<int, QueueItem> onItemUpdated)
+        {
+            for (int j = startPos; j < indices.Count; j++)
+            {
+                int rem = indices[j];
+                if (items[rem].Status == QueueItemStatus.Waiting)
+                {
+                    items[rem].Status = QueueItemStatus.Stopped;
+                    items[rem].Note = "사용자 요청으로 중지됨";
+                    NotifyUpdated(onItemUpdated, rem, items[rem]);
+                }
+            }
+        }
+
+        private static void MarkIndicesFailed(IList<QueueItem> items, List<int> indices, string message, Action<int, QueueItem> onItemUpdated)
+        {
+            for (int j = 0; j < indices.Count; j++)
+            {
+                int idx = indices[j];
+                items[idx].Status = QueueItemStatus.Failed;
+                items[idx].OutputPath = string.Empty;
+                items[idx].PdfSize = 0;
+                items[idx].Note = message;
+                NotifyUpdated(onItemUpdated, idx, items[idx]);
+            }
+        }
+
+        private static void ApplyConversionResult(QueueItem item, ConversionResult result, string successNote)
+        {
+            item.OriginalSize = result.OriginalSize > 0 ? result.OriginalSize : item.OriginalSize;
+            item.ElapsedMs = result.ElapsedMs;
+            item.OptimizedImageCount = result.OptimizedImageCount;
+
+            if (result.Success)
+            {
+                item.Status = QueueItemStatus.Completed;
+                item.OutputPath = result.OutputPath;
+                item.PdfSize = result.PdfSize;
+                item.Note = successNote;
+            }
+            else
+            {
+                item.Status = QueueItemStatus.Failed;
+                item.OutputPath = string.Empty;
+                item.PdfSize = 0;
+                item.Note = string.IsNullOrEmpty(result.ErrorMessage) ? "변환 실패" : result.ErrorMessage;
+            }
+        }
+
+        private static ComSession CreateExcelSessionWithRetry(Type excelType)
+        {
+            const int maxAttempts = 6;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                object app = null;
+                object workbooks = null;
+                try
+                {
+                    app = Activator.CreateInstance(excelType);
+                    ComSet(app, "Visible", false);
+                    ComSet(app, "DisplayAlerts", false);
+                    try { ComSet(app, "ScreenUpdating", false); } catch { }
+                    try { ComSet(app, "AskToUpdateLinks", false); } catch { }
+                    try { ComSet(app, "AutomationSecurity", MsoAutomationSecurityForceDisable); } catch { }
+                    workbooks = ComGet(app, "Workbooks");
+
+                    ComSession session = new ComSession();
+                    session.App = app;
+                    session.Collection = workbooks;
+                    return session;
+                }
+                catch (Exception ex)
+                {
+                    ReleaseComQuietly(workbooks);
+                    ReleaseComQuietly(app);
+                    COMException comEx = UnwrapComException(ex);
+                    if (comEx == null || !IsTransientComStartupError(comEx) || attempt == maxAttempts)
+                    {
+                        throw;
+                    }
+                    Thread.Sleep(350 * attempt);
+                }
+            }
+
+            throw new InvalidOperationException("Microsoft Excel COM 인스턴스를 초기화할 수 없습니다.");
+        }
+
+        private static ComSession CreatePowerPointSessionWithRetry(Type pptType)
+        {
+            const int maxAttempts = 6;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                object app = null;
+                object presentations = null;
+                try
+                {
+                    app = Activator.CreateInstance(pptType);
+                    try { ComSet(app, "DisplayAlerts", PpAlertsNone); } catch { }
+                    try { ComSet(app, "AutomationSecurity", MsoAutomationSecurityForceDisable); } catch { }
+                    presentations = ComGet(app, "Presentations");
+
+                    ComSession session = new ComSession();
+                    session.App = app;
+                    session.Collection = presentations;
+                    return session;
+                }
+                catch (Exception ex)
+                {
+                    ReleaseComQuietly(presentations);
+                    ReleaseComQuietly(app);
+                    COMException comEx = UnwrapComException(ex);
+                    if (comEx == null || !IsTransientComStartupError(comEx) || attempt == maxAttempts)
+                    {
+                        throw;
+                    }
+                    Thread.Sleep(350 * attempt);
+                }
+            }
+
+            throw new InvalidOperationException("Microsoft PowerPoint COM 인스턴스를 초기화할 수 없습니다.");
+        }
+
+        private static ConversionResult ConvertSingleExcelWorkbook(object workbooks, string sourcePath, ConversionOptions options, string batchTempRoot, int fileIndex, object outputPathLock)
+        {
+            ConversionResult result = new ConversionResult();
+            Stopwatch sw = Stopwatch.StartNew();
+            string tempDir = null;
+            object wb = null;
+
+            try
+            {
+                if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath))
+                {
+                    result.Success = false;
+                    result.ErrorMessage = "원본 파일을 찾을 수 없습니다.";
+                    return result;
+                }
+
+                result.OriginalSize = new FileInfo(sourcePath).Length;
+                tempDir = Path.Combine(batchTempRoot, "xls_" + fileIndex.ToString());
+                Directory.CreateDirectory(tempDir);
+
+                string ext = Path.GetExtension(sourcePath);
+                if (string.IsNullOrEmpty(ext)) ext = ".xlsx";
+                string tempInputPath = Path.Combine(tempDir, "input" + ext);
+                string tempPdfPath = Path.Combine(tempDir, "output.pdf");
+
+                CopyFileAllowingSharedWrite(sourcePath, tempInputPath);
+
+                object[] openArgs = new object[]
+                {
+                    tempInputPath,
+                    0,              // UpdateLinks = never
+                    true,           // ReadOnly
+                    Type.Missing,   // Format
+                    string.Empty,   // Password
+                    string.Empty,   // WriteResPassword
+                    true,           // IgnoreReadOnlyRecommended
+                    Type.Missing,   // Origin
+                    Type.Missing,   // Delimiter
+                    false,          // Editable
+                    false,          // Notify
+                    Type.Missing,   // Converter
+                    false           // AddToMru
+                };
+
+                wb = InvokeWithBusyRetry<object>(delegate()
+                {
+                    return ComInvoke(workbooks, "Open", openArgs);
+                });
+
+                int quality = (options.Preset == ConversionPreset.HighQuality) ? XlQualityStandard : XlQualityMinimum;
+                object[] exportArgs = new object[]
+                {
+                    XlTypePdf,
+                    tempPdfPath,
+                    quality,
+                    false,          // IncludeDocProperties
+                    false,          // IgnorePrintAreas
+                    Type.Missing,   // From
+                    Type.Missing,   // To
+                    false           // OpenAfterPublish
+                };
+
+                InvokeWithBusyRetry<object>(delegate()
+                {
+                    return ComInvoke(wb, "ExportAsFixedFormat", exportArgs);
+                });
+
+                if (!File.Exists(tempPdfPath) || new FileInfo(tempPdfPath).Length <= 0)
+                {
+                    result.Success = false;
+                    result.ErrorMessage = "PDF 파일이 생성되지 않았습니다. 시트에 출력할 내용이 있는지 확인하십시오.";
+                    return result;
+                }
+
+                long pdfBytes = new FileInfo(tempPdfPath).Length;
+                string finalPdfPath;
+                lock (outputPathLock)
+                {
+                    finalPdfPath = FileFilterHelper.ResolveOutputPdfPath(sourcePath, options);
+                    string finalDir = Path.GetDirectoryName(finalPdfPath);
+                    if (!string.IsNullOrEmpty(finalDir) && !Directory.Exists(finalDir))
+                    {
+                        Directory.CreateDirectory(finalDir);
+                    }
+                    File.Copy(tempPdfPath, finalPdfPath, true);
+                }
+
+                result.Success = true;
+                result.OutputPath = finalPdfPath;
+                result.PdfSize = pdfBytes;
+            }
+            catch (Exception ex)
+            {
+                result.Success = false;
+                result.ErrorMessage = FormatComError(ex);
+            }
+            finally
+            {
+                if (wb != null)
+                {
+                    try { ComInvoke(wb, "Close", new object[] { false, Type.Missing, Type.Missing }); } catch { }
+                    ReleaseComQuietly(wb);
+                    wb = null;
+                }
+                DeleteTempDirWithRetry(tempDir, 5, 100);
+                sw.Stop();
+                result.ElapsedMs = sw.ElapsedMilliseconds;
+            }
+
+            return result;
+        }
+
+        private static ConversionResult ConvertSinglePowerPoint(object presentations, string sourcePath, ConversionOptions options, string batchTempRoot, int fileIndex, object outputPathLock)
+        {
+            ConversionResult result = new ConversionResult();
+            Stopwatch sw = Stopwatch.StartNew();
+            string tempDir = null;
+            object pres = null;
+
+            try
+            {
+                if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath))
+                {
+                    result.Success = false;
+                    result.ErrorMessage = "원본 파일을 찾을 수 없습니다.";
+                    return result;
+                }
+
+                result.OriginalSize = new FileInfo(sourcePath).Length;
+                tempDir = Path.Combine(batchTempRoot, "ppt_" + fileIndex.ToString());
+                Directory.CreateDirectory(tempDir);
+
+                string ext = Path.GetExtension(sourcePath);
+                if (string.IsNullOrEmpty(ext)) ext = ".pptx";
+                string tempInputPath = Path.Combine(tempDir, "input" + ext);
+                string tempPdfPath = Path.Combine(tempDir, "output.pdf");
+
+                CopyFileAllowingSharedWrite(sourcePath, tempInputPath);
+
+                // WithWindow = msoFalse(0)으로 백그라운드 창 없이 열기
+                object[] openArgs = new object[]
+                {
+                    tempInputPath,
+                    MsoTrue,        // ReadOnly
+                    MsoFalse,       // Untitled
+                    MsoFalse        // WithWindow
+                };
+
+                pres = InvokeWithBusyRetry<object>(delegate()
+                {
+                    return ComInvoke(presentations, "Open", openArgs);
+                });
+
+                // PowerPoint 레이트 바인딩(Type.InvokeMember)에서 Interop DLL 없이 가장 안정적인 ppSaveAsPDF(32) 사용
+                object[] saveArgs = new object[]
+                {
+                    tempPdfPath,
+                    PpSaveAsPdf,
+                    MsoTriStateMixed
+                };
+
+                InvokeWithBusyRetry<object>(delegate()
+                {
+                    return ComInvoke(pres, "SaveAs", saveArgs);
+                });
+
+                if (!File.Exists(tempPdfPath) || new FileInfo(tempPdfPath).Length <= 0)
+                {
+                    result.Success = false;
+                    result.ErrorMessage = "PDF 파일이 생성되지 않았습니다.";
+                    return result;
+                }
+
+                long pdfBytes = new FileInfo(tempPdfPath).Length;
+                string finalPdfPath;
+                lock (outputPathLock)
+                {
+                    finalPdfPath = FileFilterHelper.ResolveOutputPdfPath(sourcePath, options);
+                    string finalDir = Path.GetDirectoryName(finalPdfPath);
+                    if (!string.IsNullOrEmpty(finalDir) && !Directory.Exists(finalDir))
+                    {
+                        Directory.CreateDirectory(finalDir);
+                    }
+                    File.Copy(tempPdfPath, finalPdfPath, true);
+                }
+
+                result.Success = true;
+                result.OutputPath = finalPdfPath;
+                result.PdfSize = pdfBytes;
+            }
+            catch (Exception ex)
+            {
+                result.Success = false;
+                result.ErrorMessage = FormatComError(ex);
+            }
+            finally
+            {
+                if (pres != null)
+                {
+                    try { ComInvoke(pres, "Close", null); } catch { }
+                    ReleaseComQuietly(pres);
+                    pres = null;
+                }
+                DeleteTempDirWithRetry(tempDir, 5, 100);
+                sw.Stop();
+                result.ElapsedMs = sw.ElapsedMilliseconds;
+            }
+
+            return result;
         }
 
         private static WordSession CreateWordSessionWithRetry(Type wordType)

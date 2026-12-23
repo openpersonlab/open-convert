@@ -8,7 +8,7 @@ using System.Windows.Forms;
 
 namespace OpenConvert
 {
-    public sealed class MainForm : Form
+    public sealed partial class MainForm : Form
     {
         // 열린사람 랩 브랜드 컬러 토큰
         private static readonly Color ColorBg = Color.FromArgb(255, 255, 255);
@@ -20,28 +20,78 @@ namespace OpenConvert
         private static readonly Color ColorPrimary = Color.FromArgb(0, 119, 182);
         private static readonly Color ColorSky = Color.FromArgb(41, 182, 246);
         private static readonly Color ColorDanger = Color.FromArgb(185, 28, 28);
-        private static readonly Color ColorDangerBg = Color.FromArgb(254, 242, 242);
         private static readonly Color ColorActive = Color.FromArgb(2, 132, 199);
+
+        private const int TabDocToPdf = 0;
+        private const int TabImageToPdf = 1;
+        private const int TabPdfMerge = 2;
+        private const int TabPdfSplit = 3;
+        private const int TabPdfCompress = 4;
+        private const int TabPdfToImage = 5;
+        private const int TabCount = 6;
+
+        private static readonly string[] TabTitles = new string[]
+        {
+            "문서 → PDF",
+            "이미지 → PDF",
+            "PDF 합치기",
+            "PDF 분할",
+            "PDF 압축",
+            "PDF → JPG"
+        };
+
+        private static readonly string[] TabActionLabels = new string[]
+        {
+            "변환 시작",
+            "PDF 생성",
+            "PDF 합치기",
+            "PDF 분할",
+            "PDF 압축",
+            "이미지 변환"
+        };
 
         private readonly List<QueueItem> _items = new List<QueueItem>();
         private readonly HashSet<string> _pathSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly AppSettings _settings;
         private readonly bool _wordInstalled;
+        private readonly bool _excelInstalled;
+        private readonly bool _pptInstalled;
 
         private Image _symbolImage;
         private volatile bool _isRunning;
         private volatile bool _cancelRequested;
         private Thread _workerThread;
         private Stopwatch _batchStopwatch;
+        private int _activeTab;
+        private bool _isHomeView;
 
-        // UI 컨트롤
+        // 공통 셸 컨트롤
         private Panel _brandBar;
         private Panel _headerPanel;
         private PictureBox _symbolBox;
         private Label _titleLabel;
         private Label _versionBadge;
+        private Label _brandSubLabel;
         private Label _wordStatusBadge;
 
+        private Panel _brandStatusBar;
+        private Label _brandStatusLeft;
+        private Label _brandStatusRight;
+
+        private Panel _tabBarPanel;
+        private Button _btnHome;
+        private readonly Button[] _tabButtons = new Button[TabCount];
+        private Panel _tabContentHost;
+        private readonly Panel[] _tabPanels = new Panel[TabCount];
+
+        private Panel _footerPanel;
+        private ProgressBar _progressBar;
+        private Label _progressCountLabel;
+        private Label _summaryLabel;
+        private Button _btnOpenOutput;
+        private Button _btnStartStop;
+
+        // 탭 0: 문서 -> PDF 컨트롤
         private Panel _toolbarPanel;
         private Button _btnAddFiles;
         private Button _btnAddFolder;
@@ -50,6 +100,8 @@ namespace OpenConvert
         private Label _dropHintLabel;
 
         private Panel _optionsPanel;
+        private Panel _presetGroup;
+        private Label _lblPreset;
         private Panel _outputGroup;
         private RadioButton _rbUltraLight;
         private RadioButton _rbStandard;
@@ -66,27 +118,29 @@ namespace OpenConvert
         private DoubleBufferedListView _listView;
         private Label _emptyHintLabel;
 
-        private Panel _footerPanel;
-        private ProgressBar _progressBar;
-        private Label _progressCountLabel;
-        private Label _summaryLabel;
-        private Button _btnOpenOutput;
-        private Button _btnStartStop;
-
         public MainForm(string[] initialArgs)
         {
             _settings = AppSettings.Load();
             _wordInstalled = WordPdfConverter.IsWordInstalled();
+            _excelInstalled = WordPdfConverter.IsExcelInstalled();
+            _pptInstalled = WordPdfConverter.IsPowerPointInstalled();
             _symbolImage = AppSettings.LoadEmbeddedSymbol();
 
             InitializeWindow();
-            BuildLayout();
+            BuildShellLayout();
+            BuildDocToPdfTab(_tabPanels[TabDocToPdf]);
+            BuildPdfToolTabs();
+            BuildHomeHubView();
             ApplySettingsToUi();
-            WireEvents();
+            WireShellAndDocEvents();
 
             if (initialArgs != null && initialArgs.Length > 0)
             {
-                AddInputPaths(initialArgs);
+                RouteDroppedFilesFromHome(initialArgs);
+            }
+            else
+            {
+                ShowHomeView();
             }
 
             UpdateUiState();
@@ -94,10 +148,10 @@ namespace OpenConvert
 
         private void InitializeWindow()
         {
-            Text = Program.AppName + " " + Program.AppVersion;
+            Text = Program.AppName + " " + Program.AppVersion + " · by " + Program.BrandName;
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new Size(920, 620);
-            ClientSize = new Size(1000, 660);
+            MinimumSize = new Size(980, 650);
+            ClientSize = new Size(1040, 690);
             BackColor = ColorBg;
             ForeColor = ColorTextPrimary;
             Font = new Font("Malgun Gothic", 9.5f, FontStyle.Regular);
@@ -118,7 +172,7 @@ namespace OpenConvert
             }
         }
 
-        private void BuildLayout()
+        private void BuildShellLayout()
         {
             // 1) 상단 3px 좌우 50:50 브랜드 분할 바
             _brandBar = new Panel();
@@ -138,16 +192,21 @@ namespace OpenConvert
             // 2) 상단 헤더
             _headerPanel = new Panel();
             _headerPanel.Dock = DockStyle.Top;
-            _headerPanel.Height = 56;
+            _headerPanel.Height = 54;
             _headerPanel.BackColor = ColorBg;
             _headerPanel.Padding = new Padding(16, 0, 16, 0);
             _headerPanel.Paint += DrawBottomBorder;
 
             _symbolBox = new PictureBox();
             _symbolBox.Size = new Size(28, 28);
-            _symbolBox.Location = new Point(16, 14);
+            _symbolBox.Location = new Point(16, 13);
             _symbolBox.SizeMode = PictureBoxSizeMode.Zoom;
             _symbolBox.BackColor = Color.Transparent;
+            _symbolBox.Cursor = Cursors.Hand;
+            _symbolBox.Click += delegate(object sender, EventArgs e)
+            {
+                if (!_isRunning) ShowHomeView();
+            };
             if (_symbolImage != null)
             {
                 _symbolBox.Image = _symbolImage;
@@ -158,7 +217,12 @@ namespace OpenConvert
             _titleLabel.Text = Program.AppName;
             _titleLabel.Font = new Font("Malgun Gothic", 13.5f, FontStyle.Bold);
             _titleLabel.ForeColor = ColorTextPrimary;
-            _titleLabel.Location = new Point(52, 13);
+            _titleLabel.Location = new Point(52, 12);
+            _titleLabel.Cursor = Cursors.Hand;
+            _titleLabel.Click += delegate(object sender, EventArgs e)
+            {
+                if (!_isRunning) ShowHomeView();
+            };
 
             _versionBadge = new Label();
             _versionBadge.AutoSize = true;
@@ -167,13 +231,18 @@ namespace OpenConvert
             _versionBadge.ForeColor = ColorPrimary;
             _versionBadge.BackColor = ColorAccentSoft;
             _versionBadge.Padding = new Padding(7, 3, 7, 3);
-            _versionBadge.Location = new Point(142, 18);
+            _versionBadge.Location = new Point(142, 17);
+
+            _brandSubLabel = new Label();
+            _brandSubLabel.AutoSize = true;
+            _brandSubLabel.Text = "by " + Program.BrandName;
+            _brandSubLabel.Font = new Font("Malgun Gothic", 9f, FontStyle.Regular);
+            _brandSubLabel.ForeColor = ColorTextSecondary;
+            _brandSubLabel.BackColor = Color.Transparent;
 
             _wordStatusBadge = new Label();
             _wordStatusBadge.AutoSize = true;
-            _wordStatusBadge.Text = _wordInstalled
-                ? "초고속 엔진 · " + WordPdfConverter.GetWordStatusLabel()
-                : "초고속 엔진 전용 (MS Word 미설치)";
+            _wordStatusBadge.Text = WordPdfConverter.GetOfficeStatusLabel();
             _wordStatusBadge.Font = new Font("Malgun Gothic", 8.5f, FontStyle.Bold);
             _wordStatusBadge.Padding = new Padding(9, 4, 9, 4);
             _wordStatusBadge.ForeColor = ColorPrimary;
@@ -183,36 +252,290 @@ namespace OpenConvert
             _headerPanel.Controls.Add(_symbolBox);
             _headerPanel.Controls.Add(_titleLabel);
             _headerPanel.Controls.Add(_versionBadge);
+            _headerPanel.Controls.Add(_brandSubLabel);
             _headerPanel.Controls.Add(_wordStatusBadge);
             _headerPanel.Resize += delegate(object sender, EventArgs e)
             {
                 RepositionHeaderControls();
             };
 
-            // 3) 파일 입력 툴바
+            // 3) 상단 [← 홈] + 6개 빠른 전환 탭 바 (작업 화면 진입 시 표시)
+            _tabBarPanel = new Panel();
+            _tabBarPanel.Dock = DockStyle.Top;
+            _tabBarPanel.Height = 40;
+            _tabBarPanel.BackColor = ColorSurface;
+            _tabBarPanel.Paint += DrawBottomBorder;
+
+            _btnHome = new Button();
+            _btnHome.Text = "← 홈";
+            _btnHome.FlatStyle = FlatStyle.Flat;
+            _btnHome.FlatAppearance.BorderSize = 0;
+            _btnHome.FlatAppearance.MouseOverBackColor = ColorAccentSoft;
+            _btnHome.BackColor = ColorSurface;
+            _btnHome.ForeColor = ColorTextPrimary;
+            _btnHome.Font = new Font("Malgun Gothic", 9f, FontStyle.Bold);
+            _btnHome.Cursor = Cursors.Hand;
+            _btnHome.Click += delegate(object sender, EventArgs e)
+            {
+                if (!_isRunning)
+                {
+                    ShowHomeView();
+                }
+            };
+            _tabBarPanel.Controls.Add(_btnHome);
+
+            for (int t = 0; t < TabCount; t++)
+            {
+                int tabIndex = t;
+                Button btn = new Button();
+                btn.Text = TabTitles[t];
+                btn.FlatStyle = FlatStyle.Flat;
+                btn.FlatAppearance.BorderSize = 0;
+                btn.FlatAppearance.MouseOverBackColor = ColorAccentSoft;
+                btn.Cursor = Cursors.Hand;
+                btn.Font = new Font("Malgun Gothic", 9.2f, FontStyle.Regular);
+                btn.Tag = tabIndex;
+                btn.Paint += delegate(object sender, PaintEventArgs e)
+                {
+                    Button b = (Button)sender;
+                    int idx = (int)b.Tag;
+                    if (idx == _activeTab)
+                    {
+                        using (SolidBrush br = new SolidBrush(ColorPrimary))
+                        {
+                            e.Graphics.FillRectangle(br, 0, b.Height - 3, b.Width, 3);
+                        }
+                    }
+                };
+                btn.Click += delegate(object sender, EventArgs e)
+                {
+                    if (!_isRunning)
+                    {
+                        SelectTab(tabIndex);
+                    }
+                };
+                _tabButtons[t] = btn;
+                _tabBarPanel.Controls.Add(btn);
+            }
+            _tabBarPanel.Resize += delegate(object sender, EventArgs e)
+            {
+                LayoutTabButtons();
+            };
+
+            // 4) 공통 하단 실행 바
+            _footerPanel = new Panel();
+            _footerPanel.Dock = DockStyle.Bottom;
+            _footerPanel.Height = 76;
+            _footerPanel.BackColor = ColorBg;
+            _footerPanel.Paint += DrawTopBorder;
+
+            _progressBar = new ProgressBar();
+            _progressBar.Location = new Point(16, 15);
+            _progressBar.Size = new Size(460, 18);
+            _progressBar.Style = ProgressBarStyle.Continuous;
+
+            _progressCountLabel = new Label();
+            _progressCountLabel.AutoSize = true;
+            _progressCountLabel.Font = new Font("Malgun Gothic", 9f, FontStyle.Bold);
+            _progressCountLabel.ForeColor = ColorTextPrimary;
+            _progressCountLabel.Text = "0 / 0 완료";
+            _progressCountLabel.Location = new Point(486, 15);
+
+            _summaryLabel = new Label();
+            _summaryLabel.AutoSize = true;
+            _summaryLabel.Font = new Font("Malgun Gothic", 8.8f, FontStyle.Regular);
+            _summaryLabel.ForeColor = ColorTextSecondary;
+            _summaryLabel.Text = "대기 중인 파일이 없습니다.";
+            _summaryLabel.Location = new Point(16, 43);
+
+            _btnOpenOutput = CreateSecondaryButton("결과 폴더 열기", 118);
+            _btnOpenOutput.Height = 38;
+            _btnOpenOutput.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+
+            _btnStartStop = new Button();
+            _btnStartStop.Text = "변환 시작";
+            _btnStartStop.Size = new Size(132, 38);
+            _btnStartStop.FlatStyle = FlatStyle.Flat;
+            _btnStartStop.FlatAppearance.BorderSize = 0;
+            _btnStartStop.BackColor = ColorPrimary;
+            _btnStartStop.ForeColor = Color.White;
+            _btnStartStop.Font = new Font("Malgun Gothic", 10f, FontStyle.Bold);
+            _btnStartStop.Cursor = Cursors.Hand;
+            _btnStartStop.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+
+            _footerPanel.Controls.Add(_progressBar);
+            _footerPanel.Controls.Add(_progressCountLabel);
+            _footerPanel.Controls.Add(_summaryLabel);
+            _footerPanel.Controls.Add(_btnOpenOutput);
+            _footerPanel.Controls.Add(_btnStartStop);
+            _footerPanel.Resize += delegate(object sender, EventArgs e)
+            {
+                int w = _footerPanel.ClientSize.Width;
+                _btnStartStop.Location = new Point(w - _btnStartStop.Width - 16, 19);
+                _btnOpenOutput.Location = new Point(_btnStartStop.Left - _btnOpenOutput.Width - 10, 19);
+                int barWidth = Math.Max(220, _btnOpenOutput.Left - 150);
+                _progressBar.Width = barWidth;
+                _progressCountLabel.Location = new Point(_progressBar.Right + 12, 15);
+            };
+
+            // 5) 상시 하단 브랜드 상태바 (홈 허브 · 모든 작업 탭 공통)
+            _brandStatusBar = new Panel();
+            _brandStatusBar.Dock = DockStyle.Bottom;
+            _brandStatusBar.Height = 28;
+            _brandStatusBar.BackColor = ColorBg;
+            _brandStatusBar.Paint += DrawTopBorder;
+
+            _brandStatusLeft = new Label();
+            _brandStatusLeft.AutoSize = true;
+            _brandStatusLeft.Text = "※ 100% 오프라인 동작 · 외부 서버 전송 없음 · 원본 파일 무변조";
+            _brandStatusLeft.Font = new Font("Malgun Gothic", 8.3f, FontStyle.Regular);
+            _brandStatusLeft.ForeColor = ColorTextSecondary;
+            _brandStatusLeft.Location = new Point(16, 6);
+
+            _brandStatusRight = new Label();
+            _brandStatusRight.AutoSize = true;
+            _brandStatusRight.Text = Program.AppName + " " + Program.AppVersion + " · by " + Program.BrandName;
+            _brandStatusRight.Font = new Font("Malgun Gothic", 8.5f, FontStyle.Bold);
+            _brandStatusRight.ForeColor = ColorTextPrimary;
+            _brandStatusRight.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+
+            _brandStatusBar.Controls.Add(_brandStatusLeft);
+            _brandStatusBar.Controls.Add(_brandStatusRight);
+            _brandStatusBar.Resize += delegate(object sender, EventArgs e)
+            {
+                RepositionBrandStatusBar();
+            };
+
+            // 6) 6개 탭 컨텐츠 호스트
+            _tabContentHost = new Panel();
+            _tabContentHost.Dock = DockStyle.Fill;
+            _tabContentHost.BackColor = ColorBg;
+
+            for (int t = 0; t < TabCount; t++)
+            {
+                Panel p = new Panel();
+                p.Dock = DockStyle.Fill;
+                p.BackColor = ColorBg;
+                p.Visible = (t == 0);
+                p.AllowDrop = true;
+                _tabPanels[t] = p;
+                _tabContentHost.Controls.Add(p);
+            }
+
+            // Dock 순서: Fill 먼저, Bottom(안쪽 -> 최하단), Top(안쪽 -> 최상단)
+            Controls.Add(_tabContentHost);
+            Controls.Add(_footerPanel);
+            Controls.Add(_brandStatusBar);
+            Controls.Add(_tabBarPanel);
+            Controls.Add(_headerPanel);
+            Controls.Add(_brandBar);
+
+            RepositionHeaderControls();
+            RepositionBrandStatusBar();
+            LayoutTabButtons();
+        }
+
+        private void LayoutTabButtons()
+        {
+            if (_tabBarPanel == null)
+            {
+                return;
+            }
+            int homeW = 74;
+            if (_btnHome != null)
+            {
+                _btnHome.SetBounds(12, 0, homeW, _tabBarPanel.Height - 1);
+            }
+            int x = 12 + homeW + 8;
+            int totalW = Math.Max(540, _tabBarPanel.ClientSize.Width - x - 16);
+            int btnW = Math.Min(152, totalW / TabCount);
+            for (int i = 0; i < TabCount; i++)
+            {
+                if (_tabButtons[i] != null)
+                {
+                    _tabButtons[i].SetBounds(x, 0, btnW, _tabBarPanel.Height - 1);
+                    x += btnW;
+                }
+            }
+        }
+
+        private void ShowHomeView()
+        {
+            _isHomeView = true;
+            _tabBarPanel.Visible = false;
+            _tabContentHost.Visible = false;
+            _footerPanel.Visible = false;
+            if (_homePanel != null)
+            {
+                _homePanel.Visible = true;
+                _homePanel.BringToFront();
+                LayoutHomeHub();
+            }
+        }
+
+        private void SelectTab(int tabIndex)
+        {
+            if (tabIndex < 0 || tabIndex >= TabCount)
+            {
+                return;
+            }
+            _isHomeView = false;
+            if (_homePanel != null)
+            {
+                _homePanel.Visible = false;
+            }
+            _tabBarPanel.Visible = true;
+            _tabContentHost.Visible = true;
+            _footerPanel.Visible = true;
+
+            _activeTab = tabIndex;
+            for (int i = 0; i < TabCount; i++)
+            {
+                bool active = (i == tabIndex);
+                _tabPanels[i].Visible = active;
+                _tabButtons[i].BackColor = active ? ColorBg : ColorSurface;
+                _tabButtons[i].ForeColor = active ? ColorPrimary : ColorTextSecondary;
+                _tabButtons[i].Font = new Font("Malgun Gothic", 9.2f, active ? FontStyle.Bold : FontStyle.Regular);
+                _tabButtons[i].Invalidate();
+            }
+
+            if (_activeTab == TabDocToPdf)
+            {
+                UpdateProgressSummary();
+            }
+            else
+            {
+                RefreshPdfTabFooter();
+            }
+            UpdateUiState();
+        }
+
+        private void BuildDocToPdfTab(Panel host)
+        {
+            // 파일 입력 툴바
             _toolbarPanel = new Panel();
             _toolbarPanel.Dock = DockStyle.Top;
-            _toolbarPanel.Height = 48;
+            _toolbarPanel.Height = 46;
             _toolbarPanel.BackColor = ColorBg;
             _toolbarPanel.Padding = new Padding(16, 8, 16, 8);
 
-            _btnAddFiles = CreateSecondaryButton("파일 추가", 94);
-            _btnAddFiles.Location = new Point(16, 9);
+            _btnAddFiles = CreateSecondaryButton("파일 추가", 92);
+            _btnAddFiles.Location = new Point(16, 8);
 
-            _btnAddFolder = CreateSecondaryButton("폴더 추가", 94);
-            _btnAddFolder.Location = new Point(118, 9);
+            _btnAddFolder = CreateSecondaryButton("폴더 추가", 92);
+            _btnAddFolder.Location = new Point(116, 8);
 
-            _btnRemoveSelected = CreateSecondaryButton("선택 제거", 94);
-            _btnRemoveSelected.Location = new Point(220, 9);
+            _btnRemoveSelected = CreateSecondaryButton("선택 제거", 92);
+            _btnRemoveSelected.Location = new Point(216, 8);
 
-            _btnClearList = CreateSecondaryButton("목록 비우기", 100);
-            _btnClearList.Location = new Point(322, 9);
+            _btnClearList = CreateSecondaryButton("목록 비우기", 98);
+            _btnClearList.Location = new Point(316, 8);
 
             _dropHintLabel = new Label();
             _dropHintLabel.AutoSize = true;
-            _dropHintLabel.Text = "Word 파일(.docx, .doc, .rtf) 또는 폴더를 끌어다 놓으십시오.";
+            _dropHintLabel.Text = "Word · Excel · PPT · 보고서(.out, .txt) 파일 또는 폴더를 끌어다 놓으십시오.";
             _dropHintLabel.ForeColor = ColorTextSecondary;
-            _dropHintLabel.Font = new Font("Malgun Gothic", 8.8f, FontStyle.Regular);
+            _dropHintLabel.Font = new Font("Malgun Gothic", 8.7f, FontStyle.Regular);
             _dropHintLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
 
             _toolbarPanel.Controls.Add(_btnAddFiles);
@@ -223,58 +546,58 @@ namespace OpenConvert
             _toolbarPanel.Resize += delegate(object sender, EventArgs e)
             {
                 _dropHintLabel.Location = new Point(
-                    Math.Max(436, _toolbarPanel.ClientSize.Width - _dropHintLabel.Width - 16),
-                    15);
+                    Math.Max(426, _toolbarPanel.ClientSize.Width - _dropHintLabel.Width - 16),
+                    14);
             };
 
-            // 4) 변환 옵션 바
+            // 변환 옵션 바
             _optionsPanel = new Panel();
             _optionsPanel.Dock = DockStyle.Top;
             _optionsPanel.Height = 84;
             _optionsPanel.BackColor = ColorSurface;
             _optionsPanel.Paint += DrawTopAndBottomBorder;
 
-            Panel presetGroup = new Panel();
-            presetGroup.Location = new Point(16, 9);
-            presetGroup.Size = new Size(460, 28);
-            presetGroup.BackColor = Color.Transparent;
+            _presetGroup = new Panel();
+            _presetGroup.Location = new Point(16, 9);
+            _presetGroup.Size = new Size(580, 28);
+            _presetGroup.BackColor = Color.Transparent;
 
-            Label lblPreset = new Label();
-            lblPreset.AutoSize = true;
-            lblPreset.Text = "화질";
-            lblPreset.Font = new Font("Malgun Gothic", 9f, FontStyle.Bold);
-            lblPreset.ForeColor = ColorTextPrimary;
-            lblPreset.Location = new Point(0, 5);
+            _lblPreset = new Label();
+            _lblPreset.AutoSize = true;
+            _lblPreset.Text = "모드";
+            _lblPreset.Font = new Font("Malgun Gothic", 9f, FontStyle.Bold);
+            _lblPreset.ForeColor = ColorTextPrimary;
+            _lblPreset.Location = new Point(0, 5);
 
             _rbUltraLight = new RadioButton();
             _rbUltraLight.AutoSize = true;
-            _rbUltraLight.Text = "초저용량";
-            _rbUltraLight.Location = new Point(56, 3);
+            _rbUltraLight.Text = "초고속 경량 (자체 엔진)";
+            _rbUltraLight.Location = new Point(44, 3);
 
             _rbStandard = new RadioButton();
             _rbStandard.AutoSize = true;
-            _rbStandard.Text = "표준 (권장)";
-            _rbStandard.Location = new Point(150, 3);
+            _rbStandard.Text = "Word 경량 (서식 유지)";
+            _rbStandard.Location = new Point(218, 3);
 
             _rbHighQuality = new RadioButton();
             _rbHighQuality.AutoSize = true;
-            _rbHighQuality.Text = "고화질 (인쇄용)";
-            _rbHighQuality.Location = new Point(268, 3);
+            _rbHighQuality.Text = "Word 고화질 (인쇄용)";
+            _rbHighQuality.Location = new Point(386, 3);
 
-            presetGroup.Controls.Add(lblPreset);
-            presetGroup.Controls.Add(_rbUltraLight);
-            presetGroup.Controls.Add(_rbStandard);
-            presetGroup.Controls.Add(_rbHighQuality);
+            _presetGroup.Controls.Add(_lblPreset);
+            _presetGroup.Controls.Add(_rbUltraLight);
+            _presetGroup.Controls.Add(_rbStandard);
+            _presetGroup.Controls.Add(_rbHighQuality);
 
             _chkBookmarks = new CheckBox();
             _chkBookmarks.AutoSize = true;
             _chkBookmarks.Text = "제목 책갈피 포함";
-            _chkBookmarks.Location = new Point(496, 13);
+            _chkBookmarks.Location = new Point(620, 13);
 
             _chkOverwrite = new CheckBox();
             _chkOverwrite.AutoSize = true;
             _chkOverwrite.Text = "기존 PDF 덮어쓰기";
-            _chkOverwrite.Location = new Point(646, 13);
+            _chkOverwrite.Location = new Point(760, 13);
 
             _outputGroup = new Panel();
             _outputGroup.Location = new Point(16, 44);
@@ -321,7 +644,7 @@ namespace OpenConvert
             _presetDescLabel.ForeColor = ColorTextSecondary;
             _presetDescLabel.Font = new Font("Malgun Gothic", 8.5f, FontStyle.Regular);
 
-            _optionsPanel.Controls.Add(presetGroup);
+            _optionsPanel.Controls.Add(_presetGroup);
             _optionsPanel.Controls.Add(_chkBookmarks);
             _optionsPanel.Controls.Add(_chkOverwrite);
             _optionsPanel.Controls.Add(_outputGroup);
@@ -331,67 +654,11 @@ namespace OpenConvert
                 LayoutOptionsRow();
             };
 
-            // 5) 하단 실행 바 (Dock=Bottom 먼저 추가)
-            _footerPanel = new Panel();
-            _footerPanel.Dock = DockStyle.Bottom;
-            _footerPanel.Height = 76;
-            _footerPanel.BackColor = ColorBg;
-            _footerPanel.Paint += DrawTopBorder;
-
-            _progressBar = new ProgressBar();
-            _progressBar.Location = new Point(16, 15);
-            _progressBar.Size = new Size(460, 18);
-            _progressBar.Style = ProgressBarStyle.Continuous;
-
-            _progressCountLabel = new Label();
-            _progressCountLabel.AutoSize = true;
-            _progressCountLabel.Font = new Font("Malgun Gothic", 9f, FontStyle.Bold);
-            _progressCountLabel.ForeColor = ColorTextPrimary;
-            _progressCountLabel.Text = "0 / 0 완료";
-            _progressCountLabel.Location = new Point(486, 15);
-
-            _summaryLabel = new Label();
-            _summaryLabel.AutoSize = true;
-            _summaryLabel.Font = new Font("Malgun Gothic", 8.8f, FontStyle.Regular);
-            _summaryLabel.ForeColor = ColorTextSecondary;
-            _summaryLabel.Text = "대기 중인 파일이 없습니다.";
-            _summaryLabel.Location = new Point(16, 43);
-
-            _btnOpenOutput = CreateSecondaryButton("결과 폴더 열기", 118);
-            _btnOpenOutput.Height = 38;
-            _btnOpenOutput.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-
-            _btnStartStop = new Button();
-            _btnStartStop.Text = "변환 시작";
-            _btnStartStop.Size = new Size(128, 38);
-            _btnStartStop.FlatStyle = FlatStyle.Flat;
-            _btnStartStop.FlatAppearance.BorderSize = 0;
-            _btnStartStop.BackColor = ColorPrimary;
-            _btnStartStop.ForeColor = Color.White;
-            _btnStartStop.Font = new Font("Malgun Gothic", 10f, FontStyle.Bold);
-            _btnStartStop.Cursor = Cursors.Hand;
-            _btnStartStop.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-
-            _footerPanel.Controls.Add(_progressBar);
-            _footerPanel.Controls.Add(_progressCountLabel);
-            _footerPanel.Controls.Add(_summaryLabel);
-            _footerPanel.Controls.Add(_btnOpenOutput);
-            _footerPanel.Controls.Add(_btnStartStop);
-            _footerPanel.Resize += delegate(object sender, EventArgs e)
-            {
-                int w = _footerPanel.ClientSize.Width;
-                _btnStartStop.Location = new Point(w - _btnStartStop.Width - 16, 19);
-                _btnOpenOutput.Location = new Point(_btnStartStop.Left - _btnOpenOutput.Width - 10, 19);
-                int barWidth = Math.Max(220, _btnOpenOutput.Left - 140);
-                _progressBar.Width = barWidth;
-                _progressCountLabel.Location = new Point(_progressBar.Right + 12, 15);
-            };
-
-            // 6) 대기열 표 (Dock=Fill)
+            // 대기열 표
             _listHostPanel = new Panel();
             _listHostPanel.Dock = DockStyle.Fill;
             _listHostPanel.BackColor = ColorBg;
-            _listHostPanel.Padding = new Padding(16, 12, 16, 12);
+            _listHostPanel.Padding = new Padding(16, 10, 16, 10);
 
             _listView = new DoubleBufferedListView();
             _listView.Dock = DockStyle.Fill;
@@ -414,32 +681,26 @@ namespace OpenConvert
             _listView.Columns.Add("비고", 230, HorizontalAlignment.Left);
 
             _emptyHintLabel = new Label();
-            _emptyHintLabel.Text = "변환할 Word 파일 또는 폴더를 끌어다 놓거나 상단에서 추가하십시오.";
+            _emptyHintLabel.Text = "변환할 문서(.docx, .doc, .rtf, .xlsx, .xls, .pptx, .ppt, .out, .txt) 또는 폴더를 끌어다 놓거나 상단에서 추가하십시오.";
             _emptyHintLabel.ForeColor = ColorTextSecondary;
             _emptyHintLabel.BackColor = ColorBg;
             _emptyHintLabel.TextAlign = ContentAlignment.MiddleCenter;
             _emptyHintLabel.AutoSize = false;
             _emptyHintLabel.AllowDrop = true;
-            _emptyHintLabel.Font = new Font("Malgun Gothic", 10f, FontStyle.Regular);
+            _emptyHintLabel.Font = new Font("Malgun Gothic", 9.8f, FontStyle.Regular);
 
             _listHostPanel.Controls.Add(_listView);
             _listHostPanel.Controls.Add(_emptyHintLabel);
             _emptyHintLabel.BringToFront();
-
             _listHostPanel.Resize += delegate(object sender, EventArgs e)
             {
                 AdjustListLayout();
             };
 
-            // Dock 순서: Fill 먼저, Bottom, Top(안쪽에서 바깥쪽 순)
-            Controls.Add(_listHostPanel);
-            Controls.Add(_footerPanel);
-            Controls.Add(_optionsPanel);
-            Controls.Add(_toolbarPanel);
-            Controls.Add(_headerPanel);
-            Controls.Add(_brandBar);
+            host.Controls.Add(_listHostPanel);
+            host.Controls.Add(_optionsPanel);
+            host.Controls.Add(_toolbarPanel);
 
-            RepositionHeaderControls();
             AdjustListLayout();
         }
 
@@ -489,10 +750,33 @@ namespace OpenConvert
 
         private void RepositionHeaderControls()
         {
-            _versionBadge.Location = new Point(_titleLabel.Right + 8, 17);
+            _versionBadge.Location = new Point(_titleLabel.Right + 8, 16);
+            if (_brandSubLabel != null)
+            {
+                _brandSubLabel.Location = new Point(_versionBadge.Right + 10, 18);
+            }
+            int minRightLeft = (_brandSubLabel != null ? _brandSubLabel.Right : _versionBadge.Right) + 16;
             _wordStatusBadge.Location = new Point(
-                Math.Max(_versionBadge.Right + 16, _headerPanel.ClientSize.Width - _wordStatusBadge.Width - 16),
-                16);
+                Math.Max(minRightLeft, _headerPanel.ClientSize.Width - _wordStatusBadge.Width - 16),
+                15);
+        }
+
+        private void RepositionBrandStatusBar()
+        {
+            if (_brandStatusBar == null || _brandStatusRight == null)
+            {
+                return;
+            }
+            int y = Math.Max(4, (_brandStatusBar.ClientSize.Height - _brandStatusRight.Height) / 2);
+            if (_brandStatusLeft != null)
+            {
+                int leftY = Math.Max(4, (_brandStatusBar.ClientSize.Height - _brandStatusLeft.Height) / 2);
+                _brandStatusLeft.Location = new Point(16, leftY);
+            }
+            int minX = (_brandStatusLeft != null) ? (_brandStatusLeft.Right + 16) : 16;
+            _brandStatusRight.Location = new Point(
+                Math.Max(minX, _brandStatusBar.ClientSize.Width - _brandStatusRight.Width - 16),
+                y);
         }
 
         private void AdjustListLayout()
@@ -502,7 +786,6 @@ namespace OpenConvert
                 return;
             }
 
-            // 빈 안내 문구를 헤더 아래 중앙 영역에 배치
             Rectangle lvBounds = _listView.Bounds;
             int topOffset = 36;
             _emptyHintLabel.SetBounds(
@@ -531,14 +814,14 @@ namespace OpenConvert
         {
             switch (_settings.Preset)
             {
-                case ConversionPreset.UltraLight:
-                    _rbUltraLight.Checked = true;
+                case ConversionPreset.Standard:
+                    _rbStandard.Checked = true;
                     break;
                 case ConversionPreset.HighQuality:
                     _rbHighQuality.Checked = true;
                     break;
                 default:
-                    _rbStandard.Checked = true;
+                    _rbUltraLight.Checked = true;
                     break;
             }
 
@@ -551,7 +834,7 @@ namespace OpenConvert
             UpdatePresetDescription();
         }
 
-        private void WireEvents()
+        private void WireShellAndDocEvents()
         {
             DragEnter += HandleDragEnter;
             DragDrop += HandleDragDrop;
@@ -616,7 +899,39 @@ namespace OpenConvert
             string[] dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
             if (dropped != null && dropped.Length > 0)
             {
-                AddInputPaths(dropped);
+                if (_isHomeView)
+                {
+                    RouteDroppedFilesFromHome(dropped);
+                }
+                else
+                {
+                    RouteDroppedPathsToActiveTab(dropped);
+                }
+            }
+        }
+
+        private void RouteDroppedPathsToActiveTab(string[] dropped)
+        {
+            switch (_activeTab)
+            {
+                case TabDocToPdf:
+                    AddInputPaths(dropped);
+                    break;
+                case TabImageToPdf:
+                    AddImagePaths(dropped);
+                    break;
+                case TabPdfMerge:
+                    AddMergePdfPaths(dropped);
+                    break;
+                case TabPdfSplit:
+                    SetSplitPdfFromPaths(dropped);
+                    break;
+                case TabPdfCompress:
+                    AddCompressPdfPaths(dropped);
+                    break;
+                case TabPdfToImage:
+                    AddPdfToImgPaths(dropped);
+                    break;
             }
         }
 
@@ -624,8 +939,8 @@ namespace OpenConvert
         {
             using (OpenFileDialog dlg = new OpenFileDialog())
             {
-                dlg.Title = "Word 파일 선택";
-                dlg.Filter = "Word 문서 (*.docx;*.doc;*.rtf)|*.docx;*.doc;*.rtf|모든 파일 (*.*)|*.*";
+                dlg.Title = "변환할 문서 선택";
+                dlg.Filter = "지원 문서 (*.docx;*.doc;*.rtf;*.xlsx;*.xls;*.pptx;*.ppt;*.out;*.txt)|*.docx;*.doc;*.rtf;*.xlsx;*.xls;*.pptx;*.ppt;*.out;*.txt|Word 문서 (*.docx;*.doc;*.rtf)|*.docx;*.doc;*.rtf|Excel 문서 (*.xlsx;*.xls)|*.xlsx;*.xls|PowerPoint 문서 (*.pptx;*.ppt)|*.pptx;*.ppt|텍스트 보고서 (*.out;*.txt)|*.out;*.txt|모든 파일 (*.*)|*.*";
                 dlg.Multiselect = true;
                 dlg.CheckFileExists = true;
                 if (dlg.ShowDialog(this) == DialogResult.OK && dlg.FileNames.Length > 0)
@@ -639,7 +954,7 @@ namespace OpenConvert
         {
             using (FolderBrowserDialog dlg = new FolderBrowserDialog())
             {
-                dlg.Description = "Word 문서가 들어 있는 폴더를 선택하십시오. (하위 폴더 포함)";
+                dlg.Description = "변환할 문서가 들어 있는 폴더를 선택하십시오. (하위 폴더 포함)";
                 dlg.ShowNewFolderButton = false;
                 if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.SelectedPath))
                 {
@@ -677,23 +992,32 @@ namespace OpenConvert
 
         private void HandleBrowseFolderClick(object sender, EventArgs e)
         {
+            string selected = BrowseForFolder(_txtCustomFolder.Text, "PDF 파일을 저장할 폴더를 선택하십시오.");
+            if (!string.IsNullOrEmpty(selected))
+            {
+                _txtCustomFolder.Text = selected;
+                _rbCustomFolder.Checked = true;
+                SaveCurrentSettings();
+                UpdateUiState();
+            }
+        }
+
+        private string BrowseForFolder(string currentPath, string description)
+        {
             using (FolderBrowserDialog dlg = new FolderBrowserDialog())
             {
-                dlg.Description = "PDF 파일을 저장할 폴더를 선택하십시오.";
+                dlg.Description = description;
                 dlg.ShowNewFolderButton = true;
-                if (!string.IsNullOrEmpty(_txtCustomFolder.Text) && Directory.Exists(_txtCustomFolder.Text))
+                if (!string.IsNullOrEmpty(currentPath) && Directory.Exists(currentPath))
                 {
-                    dlg.SelectedPath = _txtCustomFolder.Text;
+                    dlg.SelectedPath = currentPath;
                 }
-
                 if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.SelectedPath))
                 {
-                    _txtCustomFolder.Text = dlg.SelectedPath;
-                    _rbCustomFolder.Checked = true;
-                    SaveCurrentSettings();
-                    UpdateUiState();
+                    return dlg.SelectedPath;
                 }
             }
+            return null;
         }
 
         private void HandleListDoubleClick(object sender, EventArgs e)
@@ -718,6 +1042,12 @@ namespace OpenConvert
 
         private void HandleOpenOutputClick(object sender, EventArgs e)
         {
+            if (_activeTab != TabDocToPdf)
+            {
+                OpenActivePdfTabOutput();
+                return;
+            }
+
             string targetFile = null;
             string targetDir = null;
 
@@ -761,7 +1091,12 @@ namespace OpenConvert
                 }
             }
 
-            if (targetDir != null)
+            OpenExplorerDirOrWarn(targetDir);
+        }
+
+        private void OpenExplorerDirOrWarn(string targetDir)
+        {
+            if (!string.IsNullOrEmpty(targetDir) && Directory.Exists(targetDir))
             {
                 try
                 {
@@ -793,19 +1128,26 @@ namespace OpenConvert
                 _cancelRequested = true;
                 _btnStartStop.Enabled = false;
                 _btnStartStop.Text = "중지 중...";
-                _summaryLabel.Text = "현재 파일 처리 후 변환을 중지합니다.";
+                _summaryLabel.Text = "현재 항목 처리 후 작업을 중지합니다.";
                 return;
             }
 
-            StartConversion();
+            if (_activeTab == TabDocToPdf)
+            {
+                StartDocConversion();
+            }
+            else
+            {
+                StartActivePdfTabJob();
+            }
         }
 
-        private void StartConversion()
+        private void StartDocConversion()
         {
             if (_items.Count == 0)
             {
                 MessageBox.Show(
-                    "변환할 파일이 없습니다. Word 파일 또는 폴더를 먼저 추가하십시오.",
+                    "변환할 파일이 없습니다. 파일 또는 폴더를 먼저 추가하십시오.",
                     Program.AppName,
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
@@ -813,26 +1155,85 @@ namespace OpenConvert
             }
 
             ConversionOptions options = ReadCurrentOptions();
-            if (!_wordInstalled)
+
+            if (options.Preset != ConversionPreset.UltraLight)
             {
-                bool needsWord = false;
+                int largeCount = 0;
+                string firstLargeName = null;
                 for (int i = 0; i < _items.Count; i++)
                 {
-                    if (!FastDocxPdfEngine.IsEligibleCandidate(_items[i].SourcePath, options))
+                    if (FastDocxPdfEngine.IsLargeFastEligibleDocx(
+                        _items[i].SourcePath,
+                        FastDocxPdfEngine.LargeDocumentXmlThresholdBytes))
                     {
-                        needsWord = true;
-                        break;
+                        if (firstLargeName == null)
+                        {
+                            firstLargeName = _items[i].FileName;
+                        }
+                        largeCount++;
                     }
                 }
-                if (needsWord)
+
+                if (largeCount > 0)
                 {
-                    MessageBox.Show(
-                        "이미지·복합 서식 문서, 구형 .doc/.rtf, 또는 고화질 프리셋에는 Microsoft Word가 필요합니다.\r\nMS Word 설치 여부를 확인한 뒤 다시 시도하십시오.",
+                    string targetLabel = (largeCount == 1)
+                        ? firstLargeName
+                        : firstLargeName + " 외 " + (largeCount - 1).ToString() + "건";
+                    DialogResult choice = MessageBox.Show(
+                        "대용량 텍스트·표 문서(" + targetLabel + ")가 포함되어 있어 MS Word 변환에 수 분 이상 걸릴 수 있습니다.\r\n\r\n"
+                        + "초고속 경량 (자체 엔진)으로 전환해 변환하시겠습니까?\r\n"
+                        + "· 예: 초고속 경량으로 전환 후 변환\r\n"
+                        + "· 아니오: 현재 모드로 그대로 변환",
                         Program.AppName,
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Warning);
-                    return;
+                        MessageBoxButtons.YesNoCancel,
+                        MessageBoxIcon.Information);
+
+                    if (choice == DialogResult.Cancel)
+                    {
+                        return;
+                    }
+                    if (choice == DialogResult.Yes)
+                    {
+                        _rbUltraLight.Checked = true;
+                        options.Preset = ConversionPreset.UltraLight;
+                    }
                 }
+            }
+
+            // 필요한 Office 앱 설치 여부 확인
+            bool missingWord = false;
+            bool missingExcel = false;
+            bool missingPpt = false;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                string src = _items[i].SourcePath;
+                if (FileFilterHelper.IsExcelFile(src))
+                {
+                    if (!_excelInstalled) missingExcel = true;
+                }
+                else if (FileFilterHelper.IsPowerPointFile(src))
+                {
+                    if (!_pptInstalled) missingPpt = true;
+                }
+                else if (!FastTextReportPdfEngine.IsSupportedReportText(src)
+                    && !FastDocxPdfEngine.IsEligibleCandidate(src, options))
+                {
+                    if (!_wordInstalled) missingWord = true;
+                }
+            }
+
+            if (missingWord || missingExcel || missingPpt)
+            {
+                List<string> missing = new List<string>();
+                if (missingWord) missing.Add("Word");
+                if (missingExcel) missing.Add("Excel");
+                if (missingPpt) missing.Add("PowerPoint");
+                MessageBox.Show(
+                    "대기열의 문서를 변환하려면 Microsoft " + string.Join("·", missing.ToArray()) + " 설치가 필요합니다.\r\n설치 여부를 확인한 뒤 다시 시도하십시오.",
+                    Program.AppName,
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
             }
 
             if (options.UseCustomOutputDir && string.IsNullOrEmpty(options.CustomOutputDir))
@@ -863,7 +1264,7 @@ namespace OpenConvert
             _progressBar.Maximum = _items.Count;
             _progressBar.Value = 0;
             _progressCountLabel.Text = "0 / " + _items.Count.ToString() + " 완료";
-            _summaryLabel.Text = "Word 엔진을 준비하고 있습니다.";
+            _summaryLabel.Text = "변환 엔진을 준비하고 있습니다.";
 
             UpdateUiState();
 
@@ -942,7 +1343,7 @@ namespace OpenConvert
             if (_isRunning && _workerThread != null && _workerThread.IsAlive)
             {
                 DialogResult answer = MessageBox.Show(
-                    "변환이 진행 중입니다. 현재 파일이 마무리된 뒤 안전하게 중지하고 종료하시겠습니까?",
+                    "작업이 진행 중입니다. 현재 항목이 마무리된 뒤 안전하게 중지하고 종료하시겠습니까?",
                     Program.AppName,
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question);
@@ -955,7 +1356,6 @@ namespace OpenConvert
 
                 _cancelRequested = true;
                 Enabled = false;
-                // Word COM이 안전하게 Quit 및 해제될 때까지 짧게 대기 (강제 Kill 금지)
                 DateTime deadline = DateTime.UtcNow.AddSeconds(15);
                 while (_workerThread != null && _workerThread.IsAlive && DateTime.UtcNow < deadline)
                 {
@@ -994,7 +1394,7 @@ namespace OpenConvert
             if (added == 0 && validFiles.Count == 0)
             {
                 MessageBox.Show(
-                    "추가할 수 있는 Word 문서(.docx, .doc, .rtf)가 없습니다.",
+                    "추가할 수 있는 지원 파일(.docx, .doc, .rtf, .xlsx, .xls, .pptx, .ppt, .out, .txt)이 없습니다.",
                     Program.AppName,
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
@@ -1093,7 +1493,10 @@ namespace OpenConvert
 
             lvi.SubItems[2].ForeColor = statusColor;
             lvi.SubItems[2].Font = new Font(_listView.Font, style);
-            lvi.SubItems[4].ForeColor = (status == QueueItemStatus.Completed) ? ColorPrimary : ColorTextSecondary;
+            if (lvi.SubItems.Count > 4)
+            {
+                lvi.SubItems[4].ForeColor = (status == QueueItemStatus.Completed) ? ColorPrimary : ColorTextSecondary;
+            }
         }
 
         private void LayoutOptionsRow()
@@ -1102,6 +1505,22 @@ namespace OpenConvert
             {
                 return;
             }
+
+            if (_presetGroup != null && _lblPreset != null)
+            {
+                int x = _lblPreset.Right + 10;
+                _rbUltraLight.Location = new Point(x, 3);
+                x = _rbUltraLight.Right + 12;
+                _rbStandard.Location = new Point(x, 3);
+                x = _rbStandard.Right + 12;
+                _rbHighQuality.Location = new Point(x, 3);
+                _presetGroup.Width = _rbHighQuality.Right + 6;
+
+                int chkLeft = _presetGroup.Right + 18;
+                _chkBookmarks.Location = new Point(chkLeft, 13);
+                _chkOverwrite.Location = new Point(_chkBookmarks.Right + 14, 13);
+            }
+
             int w = _optionsPanel.ClientSize.Width;
             int descLeft = Math.Max(560, w - _presetDescLabel.Width - 16);
             _presetDescLabel.Location = new Point(descLeft, 50);
@@ -1158,6 +1577,11 @@ namespace OpenConvert
 
         private void UpdateProgressSummary()
         {
+            if (_activeTab != TabDocToPdf)
+            {
+                return;
+            }
+
             int total = _items.Count;
             int done = 0;
             int completed = 0;
@@ -1233,13 +1657,21 @@ namespace OpenConvert
         private void UpdateUiState()
         {
             bool idle = !_isRunning;
-            bool hasItems = (_items.Count > 0);
+            if (_btnHome != null)
+            {
+                _btnHome.Enabled = idle;
+            }
+            for (int t = 0; t < TabCount; t++)
+            {
+                _tabButtons[t].Enabled = idle || (t == _activeTab);
+            }
 
-            _emptyHintLabel.Visible = !hasItems;
+            bool hasDocItems = (_items.Count > 0);
+            _emptyHintLabel.Visible = !hasDocItems;
             _btnAddFiles.Enabled = idle;
             _btnAddFolder.Enabled = idle;
             _btnRemoveSelected.Enabled = idle && (_listView.SelectedIndices.Count > 0);
-            _btnClearList.Enabled = idle && hasItems;
+            _btnClearList.Enabled = idle && hasDocItems;
 
             _rbUltraLight.Enabled = idle;
             _rbStandard.Enabled = idle;
@@ -1251,18 +1683,26 @@ namespace OpenConvert
             _txtCustomFolder.Enabled = idle && _rbCustomFolder.Checked;
             _btnBrowseFolder.Enabled = idle && _rbCustomFolder.Checked;
 
-            _btnOpenOutput.Enabled = hasItems || (_rbCustomFolder.Checked && Directory.Exists(_txtCustomFolder.Text));
+            UpdatePdfTabsUiState(idle);
+
+            bool canStart = (_activeTab == TabDocToPdf) ? hasDocItems : CanStartActivePdfTab();
+            bool canOpen = (_activeTab == TabDocToPdf)
+                ? (hasDocItems || (_rbCustomFolder.Checked && Directory.Exists(_txtCustomFolder.Text)))
+                : CanOpenActivePdfTabOutput();
+
+            _btnOpenOutput.Enabled = canOpen;
 
             if (_isRunning)
             {
                 _btnStartStop.Enabled = !_cancelRequested;
                 _btnStartStop.Text = _cancelRequested ? "중지 중..." : "중지";
                 _btnStartStop.BackColor = ColorDanger;
+                _btnStartStop.ForeColor = Color.White;
             }
             else
             {
-                _btnStartStop.Enabled = hasItems;
-                _btnStartStop.Text = "변환 시작";
+                _btnStartStop.Enabled = canStart;
+                _btnStartStop.Text = TabActionLabels[_activeTab];
                 _btnStartStop.BackColor = _btnStartStop.Enabled ? ColorPrimary : ColorBorder;
                 _btnStartStop.ForeColor = _btnStartStop.Enabled ? Color.White : ColorTextSecondary;
             }

@@ -15,13 +15,30 @@ namespace OpenConvert
         private const string WNs = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
         private const string RNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
+        // Word 쪽나눔 병목이 두드러지는 대용량 표 문서(비압축 document.xml 10 MB 이상) 판단 기준
+        public const long LargeDocumentXmlThresholdBytes = 10L * 1024L * 1024L;
+
         public static bool IsEligibleCandidate(string filePath, ConversionOptions options)
         {
-            if (options == null || options.Preset == ConversionPreset.HighQuality)
+            if (options == null || options.Preset != ConversionPreset.UltraLight)
             {
                 return false;
             }
 
+            long docXmlBytes;
+            return TryGetFastEligibleDocumentXmlBytes(filePath, out docXmlBytes);
+        }
+
+        public static bool IsLargeFastEligibleDocx(string filePath, long minDocumentXmlBytes)
+        {
+            long docXmlBytes;
+            return TryGetFastEligibleDocumentXmlBytes(filePath, out docXmlBytes)
+                && docXmlBytes >= minDocumentXmlBytes;
+        }
+
+        private static bool TryGetFastEligibleDocumentXmlBytes(string filePath, out long documentXmlBytes)
+        {
+            documentXmlBytes = 0;
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
             {
                 return false;
@@ -34,15 +51,19 @@ namespace OpenConvert
 
             try
             {
-                using (ZipArchive zip = ZipFile.OpenRead(filePath))
+                // 원본이 이미 MS Word에 열려 있어도 읽기 공유로 검사 (FileShare.ReadWrite)
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
                 {
                     bool hasDocument = false;
                     for (int i = 0; i < zip.Entries.Count; i++)
                     {
-                        string name = zip.Entries[i].FullName;
+                        ZipArchiveEntry entry = zip.Entries[i];
+                        string name = entry.FullName;
                         if (string.Equals(name, "word/document.xml", StringComparison.OrdinalIgnoreCase))
                         {
                             hasDocument = true;
+                            documentXmlBytes = entry.Length;
                         }
                         else if (name.StartsWith("word/media/", StringComparison.OrdinalIgnoreCase)
                             || name.StartsWith("word/charts/", StringComparison.OrdinalIgnoreCase)
@@ -580,6 +601,14 @@ namespace OpenConvert
                     {
                         ProcessTable(bodyReader, engine, isCancelRequested);
                     }
+                    else if (bodyReader.LocalName == "bookmarkStart")
+                    {
+                        string bm = bodyReader.GetAttribute("name", WNs);
+                        if (!string.IsNullOrEmpty(bm) && !bm.StartsWith("_GoBack", StringComparison.OrdinalIgnoreCase))
+                        {
+                            engine.RecordPendingBookmark(bm);
+                        }
+                    }
                 }
             }
         }
@@ -593,9 +622,11 @@ namespace OpenConvert
             data.IsMono = IsMonospaceFont(tableStyle != null ? tableStyle.FontName : styles.DefaultFontName);
 
             StringBuilder sb = new StringBuilder();
+            StringBuilder rightSb = null;
+            bool inRightTab = false;
             bool inPPr = false;
             bool inRPr = false;
-            bool inField = false;
+            int fieldDepth = 0;
             bool inFieldInstr = false;
             bool skipRunText = false;
             bool runBold = false;
@@ -625,6 +656,26 @@ namespace OpenConvert
                             runMono = false;
                             skipRunText = false;
                         }
+                        else if (ln == "hyperlink")
+                        {
+                            string anchor = sub.GetAttribute("anchor", WNs);
+                            if (!string.IsNullOrEmpty(anchor) && string.IsNullOrEmpty(data.LinkAnchor))
+                            {
+                                data.LinkAnchor = anchor;
+                            }
+                        }
+                        else if (ln == "bookmarkStart")
+                        {
+                            string bm = sub.GetAttribute("name", WNs);
+                            if (!string.IsNullOrEmpty(bm) && !bm.StartsWith("_GoBack", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (data.BookmarkNames == null)
+                                {
+                                    data.BookmarkNames = new List<string>();
+                                }
+                                data.BookmarkNames.Add(bm);
+                            }
+                        }
                         else if (inPPr && ln == "pStyle")
                         {
                             string sid = sub.GetAttribute("val", WNs);
@@ -642,6 +693,14 @@ namespace OpenConvert
                         else if (inPPr && ln == "jc")
                         {
                             data.Align = ParseAlign(sub.GetAttribute("val", WNs));
+                        }
+                        else if (inPPr && ln == "tab")
+                        {
+                            string tabVal = sub.GetAttribute("val", WNs);
+                            if (string.Equals(tabVal, "right", StringComparison.OrdinalIgnoreCase))
+                            {
+                                data.HasRightDotTab = true;
+                            }
                         }
                         else if (inPPr && ln == "pageBreakBefore")
                         {
@@ -687,16 +746,21 @@ namespace OpenConvert
                                 if (inPPr) data.IsMono = mono; else runMono = mono;
                             }
                         }
-                        else if (inRPr && ln == "webHidden")
+                        else if (inRPr && ln == "vanish")
                         {
+                            // 인쇄·PDF에서도 숨김 처리되는 텍스트만 제외 (webHidden은 인쇄·목차 페이지 번호에 표시됨)
                             skipRunText = true;
                         }
                         else if (ln == "fldChar")
                         {
                             string ft = sub.GetAttribute("fldCharType", WNs);
-                            if (ft == "begin") { inField = true; inFieldInstr = true; }
+                            if (ft == "begin") { fieldDepth++; inFieldInstr = true; }
                             else if (ft == "separate") { inFieldInstr = false; }
-                            else if (ft == "end") { inField = false; inFieldInstr = false; }
+                            else if (ft == "end")
+                            {
+                                if (fieldDepth > 0) fieldDepth--;
+                                inFieldInstr = false;
+                            }
                         }
                         else if (ln == "br")
                         {
@@ -707,14 +771,22 @@ namespace OpenConvert
                             }
                             else
                             {
-                                sb.Append('\n');
+                                (inRightTab ? rightSb : sb).Append('\n');
                             }
                         }
-                        else if (ln == "tab")
+                        else if (!inPPr && ln == "tab")
                         {
                             if (!skipRunText)
                             {
-                                sb.Append("   ");
+                                if (data.HasRightDotTab && !inRightTab)
+                                {
+                                    inRightTab = true;
+                                    rightSb = new StringBuilder();
+                                }
+                                else
+                                {
+                                    (inRightTab ? rightSb : sb).Append("   ");
+                                }
                             }
                         }
                         else if (ln == "t")
@@ -722,17 +794,17 @@ namespace OpenConvert
                             string txt = sub.ReadElementContentAsString();
                             if (!inFieldInstr && !skipRunText && !string.IsNullOrEmpty(txt))
                             {
-                                if (!anyRunSeen)
+                                if (!anyRunSeen && !inRightTab)
                                 {
                                     if (runSize > 0f) data.FontSize = runSize;
                                     if (runBold) data.Bold = true;
                                     if (runMono) data.IsMono = true;
                                     anyRunSeen = true;
                                 }
-                                sb.Append(txt);
+                                (inRightTab ? rightSb : sb).Append(txt);
                             }
                         }
-                        else if (ln == "instrText" && inField)
+                        else if (ln == "instrText" && fieldDepth > 0)
                         {
                             // 필드 명령 텍스트는 출력하지 않음
                             sub.ReadElementContentAsString();
@@ -747,6 +819,7 @@ namespace OpenConvert
             }
 
             data.Text = sb.ToString();
+            data.RightTabText = (rightSb != null) ? rightSb.ToString().Trim() : string.Empty;
             if (data.FontSize < 5f) data.FontSize = 9f;
             if (data.FontSize > 36f) data.FontSize = 36f;
             return data;
@@ -1146,6 +1219,10 @@ namespace OpenConvert
         {
             public string StyleId = string.Empty;
             public string Text = string.Empty;
+            public string RightTabText = string.Empty;
+            public string LinkAnchor = string.Empty;
+            public List<string> BookmarkNames;
+            public bool HasRightDotTab;
             public TextAlign Align = TextAlign.Left;
             public float FontSize = 10f;
             public bool Bold;
@@ -1157,6 +1234,35 @@ namespace OpenConvert
             public float SpaceBefore;
             public float SpaceAfter;
             public float IndentLeft;
+        }
+
+        private sealed class BookmarkTarget
+        {
+            public int PageNumber;
+            public int PageObjId;
+            public float PageHeight;
+        }
+
+        private sealed class DeferredTocLine
+        {
+            public string LeftText;
+            public string FallbackPageText;
+            public string LinkAnchor;
+            public float LeftX;
+            public float AvailW;
+            public float BaselineY;
+            public float FontSize;
+            public bool Bold;
+            public bool IsMono;
+        }
+
+        private sealed class DeferredTocPage
+        {
+            public int PageSlotIndex;
+            public float PageWidth;
+            public float PageHeight;
+            public string BaseContent;
+            public List<DeferredTocLine> TocLines;
         }
 
         private sealed class TableContext
@@ -1221,6 +1327,21 @@ namespace OpenConvert
             private float _gridBlockTotalW;
             private float[] _gridBlockCols;
 
+            // .docx 목차(TOC) 실제 PDF 페이지 번호 연동 + 클릭 링크(/Subtype /Link)용 북마크·지연 페이지
+            private readonly List<string> _pendingBookmarks = new List<string>();
+            private readonly List<string> _currentPageBookmarks = new List<string>();
+            private readonly Dictionary<string, BookmarkTarget> _bookmarkTargets = new Dictionary<string, BookmarkTarget>(StringComparer.Ordinal);
+            private readonly List<DeferredTocLine> _currentPageTocLines = new List<DeferredTocLine>();
+            private readonly List<DeferredTocPage> _deferredTocPages = new List<DeferredTocPage>();
+
+            public void RecordPendingBookmark(string name)
+            {
+                if (!string.IsNullOrEmpty(name))
+                {
+                    _pendingBookmarks.Add(name);
+                }
+            }
+
             public LayoutEngine(StreamingPdfWriter pdf, StyleCatalog styles, List<SectionSpec> sections, ConversionOptions options)
             {
                 _pdf = pdf;
@@ -1284,6 +1405,13 @@ namespace OpenConvert
                 _curTextColor = null;
                 _gridBlockActive = false;
                 _gridBlockCols = null;
+                _currentPageBookmarks.Clear();
+                _currentPageTocLines.Clear();
+                if (_pendingBookmarks.Count > 0)
+                {
+                    _currentPageBookmarks.AddRange(_pendingBookmarks);
+                    _pendingBookmarks.Clear();
+                }
 
                 float headerBottomY = sec.PageHeight - sec.MarginTop;
 
@@ -1415,12 +1543,43 @@ namespace OpenConvert
                 }
 
                 SectionSpec sec = CurrentSection;
-                _pdf.AddPage(sec.PageWidth, sec.PageHeight, combined.ToString());
+                if (_currentPageTocLines.Count > 0)
+                {
+                    // 목차 페이지는 본문 북마크의 실제 PDF 페이지 번호·객체 ID 확보 후 최종 기록
+                    int slotIdx = _pdf.ReservePageSlot();
+                    DeferredTocPage dp = new DeferredTocPage();
+                    dp.PageSlotIndex = slotIdx;
+                    dp.PageWidth = sec.PageWidth;
+                    dp.PageHeight = sec.PageHeight;
+                    dp.BaseContent = combined.ToString();
+                    dp.TocLines = new List<DeferredTocLine>(_currentPageTocLines);
+                    _deferredTocPages.Add(dp);
+                }
+                else
+                {
+                    int pageObjId = _pdf.AddPage(sec.PageWidth, sec.PageHeight, combined.ToString());
+                    if (_currentPageBookmarks.Count > 0)
+                    {
+                        BookmarkTarget target = new BookmarkTarget();
+                        target.PageNumber = _pageNumber;
+                        target.PageObjId = pageObjId;
+                        target.PageHeight = sec.PageHeight;
+                        for (int b = 0; b < _currentPageBookmarks.Count; b++)
+                        {
+                            if (!_bookmarkTargets.ContainsKey(_currentPageBookmarks[b]))
+                            {
+                                _bookmarkTargets[_currentPageBookmarks[b]] = target;
+                            }
+                        }
+                    }
+                }
 
                 _fillBuf.Length = 0;
                 _gridBuf.Length = 0;
                 _textBuf.Length = 0;
                 _textStarted = false;
+                _currentPageBookmarks.Clear();
+                _currentPageTocLines.Clear();
                 _pageOpen = false;
             }
 
@@ -1435,6 +1594,14 @@ namespace OpenConvert
 
                 EnsurePage();
                 SectionSpec sec = CurrentSection;
+
+                if (p.BookmarkNames != null && p.BookmarkNames.Count > 0)
+                {
+                    for (int b = 0; b < p.BookmarkNames.Count; b++)
+                    {
+                        _currentPageBookmarks.Add(p.BookmarkNames[b]);
+                    }
+                }
 
                 if (p.SpaceBefore > 0f)
                 {
@@ -1451,7 +1618,36 @@ namespace OpenConvert
                 float leftX = sec.MarginLeft + Math.Min(p.IndentLeft, sec.ContentWidth * 0.4f);
                 float availW = Math.Max(60f, sec.ContentWidth - (leftX - sec.MarginLeft));
 
-                if (string.IsNullOrEmpty(p.Text))
+                if (p.HasRightDotTab && !string.IsNullOrEmpty(p.Text))
+                {
+                    if (_cursorY - lineHeight < sec.MarginBottom)
+                    {
+                        StartNewPage();
+                        sec = CurrentSection;
+                    }
+
+                    float baselineY = _cursorY - fontSize;
+                    if (!string.IsNullOrEmpty(p.LinkAnchor))
+                    {
+                        DeferredTocLine tocLine = new DeferredTocLine();
+                        tocLine.LeftText = p.Text.TrimEnd();
+                        tocLine.FallbackPageText = p.RightTabText;
+                        tocLine.LinkAnchor = p.LinkAnchor;
+                        tocLine.LeftX = leftX;
+                        tocLine.AvailW = availW;
+                        tocLine.BaselineY = baselineY;
+                        tocLine.FontSize = fontSize;
+                        tocLine.Bold = p.Bold;
+                        tocLine.IsMono = p.IsMono;
+                        _currentPageTocLines.Add(tocLine);
+                    }
+                    else
+                    {
+                        DrawDottedLeaderLine(p.Text.TrimEnd(), p.RightTabText, leftX, availW, baselineY, fontSize, p.Bold, p.IsMono);
+                    }
+                    _cursorY -= lineHeight;
+                }
+                else if (string.IsNullOrEmpty(p.Text))
                 {
                     _cursorY -= lineHeight * 0.65f;
                     if (_cursorY < sec.MarginBottom + 10f)
@@ -1783,6 +1979,95 @@ namespace OpenConvert
                     StartNewPage();
                     FlushPage();
                 }
+
+                // 지연 보관된 목차 페이지에 실제 PDF 페이지 번호·점선 리더·클릭 링크(/Link) 최종 기록
+                for (int i = 0; i < _deferredTocPages.Count; i++)
+                {
+                    DeferredTocPage dp = _deferredTocPages[i];
+                    _textBuf.Length = 0;
+                    _textStarted = false;
+                    _textX = 0f;
+                    _textY = 0f;
+                    _curFont = null;
+                    _curFontSize = 0f;
+                    _curTextColor = null;
+
+                    List<PdfLinkAnnot> links = new List<PdfLinkAnnot>();
+                    for (int k = 0; k < dp.TocLines.Count; k++)
+                    {
+                        DeferredTocLine line = dp.TocLines[k];
+                        string pageText = line.FallbackPageText;
+                        BookmarkTarget target;
+                        if (!string.IsNullOrEmpty(line.LinkAnchor) && _bookmarkTargets.TryGetValue(line.LinkAnchor, out target))
+                        {
+                            pageText = target.PageNumber.ToString(CultureInfo.InvariantCulture);
+
+                            PdfLinkAnnot annot = new PdfLinkAnnot();
+                            annot.X1 = line.LeftX;
+                            annot.Y1 = line.BaselineY - 2.5f;
+                            annot.X2 = line.LeftX + line.AvailW;
+                            annot.Y2 = line.BaselineY + line.FontSize + 1.5f;
+                            annot.TargetPageObjId = target.PageObjId;
+                            annot.TargetPageHeight = target.PageHeight;
+                            links.Add(annot);
+
+                            if (_options != null && _options.IncludeBookmarks)
+                            {
+                                _pdf.RecordBookmarkToPageObj(line.LeftText, target.PageObjId, target.PageHeight);
+                            }
+                        }
+
+                        DrawDottedLeaderLine(line.LeftText, pageText, line.LeftX, line.AvailW, line.BaselineY, line.FontSize, line.Bold, line.IsMono);
+                    }
+
+                    if (_textStarted)
+                    {
+                        _textBuf.Append("ET\n");
+                        _textStarted = false;
+                    }
+
+                    string finalContent = dp.BaseContent + _textBuf.ToString();
+                    _pdf.CommitReservedPage(dp.PageSlotIndex, dp.PageWidth, dp.PageHeight, finalContent, links);
+                }
+
+                _deferredTocPages.Clear();
+            }
+
+            private void DrawDottedLeaderLine(string leftText, string rightText, float leftX, float availW, float baselineY, float fontSize, bool bold, bool mono)
+            {
+                float rightW = string.IsNullOrEmpty(rightText) ? 0f : MeasureTextWidth(rightText, fontSize, false);
+                float maxLeftW = Math.Max(40f, availW - rightW - 14f);
+                string trimmedLeft = leftText;
+                if (MeasureTextWidth(trimmedLeft, fontSize, mono) > maxLeftW)
+                {
+                    int cut = trimmedLeft.Length;
+                    while (cut > 4 && MeasureTextWidth(trimmedLeft.Substring(0, cut), fontSize, mono) > maxLeftW)
+                    {
+                        cut--;
+                    }
+                    trimmedLeft = trimmedLeft.Substring(0, cut);
+                }
+
+                DrawTextLine(trimmedLeft, leftX, maxLeftW, baselineY, fontSize, bold, mono, TextAlign.Left, "0.08 g");
+
+                if (!string.IsNullOrEmpty(rightText))
+                {
+                    float leftW = MeasureTextWidth(trimmedLeft, fontSize, mono);
+                    float dotStartX = leftX + leftW + 4f;
+                    float dotEndX = leftX + availW - rightW - 4f;
+                    float dotW = MeasureCharWidth('.', fontSize, false);
+                    if (dotEndX - dotStartX > dotW * 2f)
+                    {
+                        int dotCount = (int)((dotEndX - dotStartX) / dotW);
+                        if (dotCount > 220) dotCount = 220;
+                        if (dotCount >= 2)
+                        {
+                            DrawTextLine(new string('.', dotCount), dotStartX, dotEndX - dotStartX, baselineY, fontSize, false, false, TextAlign.Left, "0.35 g");
+                        }
+                    }
+
+                    DrawTextLine(rightText, leftX, availW, baselineY, fontSize, bold, false, TextAlign.Right, "0.08 g");
+                }
             }
 
             private void DrawTextLine(string text, float boxX, float boxW, float baselineY, float fontSize, bool bold, bool mono, TextAlign align, string colorCmd)
@@ -2037,10 +2322,22 @@ namespace OpenConvert
             }
         }
 
-        private sealed class BookmarkEntry
+        internal sealed class BookmarkEntry
         {
             public string Title;
             public int PageIndex;
+            public int TargetPageObjId;
+            public float TargetPageHeight;
+        }
+
+        internal sealed class PdfLinkAnnot
+        {
+            public float X1;
+            public float Y1;
+            public float X2;
+            public float Y2;
+            public int TargetPageObjId;
+            public float TargetPageHeight;
         }
 
         private sealed class GlyphRef
@@ -2058,7 +2355,7 @@ namespace OpenConvert
             public readonly List<int> CharProcObjIds = new List<int>();
         }
 
-        private sealed class StreamingPdfWriter : IDisposable
+        internal sealed class StreamingPdfWriter : IDisposable
         {
             private readonly FileStream _fs;
             private readonly List<long> _offsets = new List<long>();
@@ -2251,10 +2548,62 @@ namespace OpenConvert
                 BookmarkEntry bm = new BookmarkEntry();
                 bm.Title = title.Length > 100 ? title.Substring(0, 100) : title;
                 bm.PageIndex = Math.Max(0, oneBasedPage - 1);
+                bm.TargetPageObjId = 0;
+                bm.TargetPageHeight = 800f;
                 _bookmarks.Add(bm);
             }
 
-            public void AddPage(float widthPt, float heightPt, string content)
+            public void RecordBookmarkToPageObj(string title, int pageObjId, float pageHeight)
+            {
+                if (!_enableBookmarks || string.IsNullOrEmpty(title) || pageObjId <= 0 || _bookmarks.Count >= 500)
+                {
+                    return;
+                }
+                BookmarkEntry bm = new BookmarkEntry();
+                bm.Title = title.Length > 120 ? title.Substring(0, 120) : title;
+                bm.PageIndex = -1;
+                bm.TargetPageObjId = pageObjId;
+                bm.TargetPageHeight = pageHeight;
+                _bookmarks.Add(bm);
+            }
+
+            public int ReservePageSlot()
+            {
+                int slot = _pageObjIds.Count;
+                _pageObjIds.Add(0);
+                return slot;
+            }
+
+            public int CommitReservedPage(int slotIndex, float widthPt, float heightPt, string content, List<PdfLinkAnnot> links)
+            {
+                int pageId = WritePageObject(widthPt, heightPt, content, links);
+                _pageObjIds[slotIndex] = pageId;
+                return pageId;
+            }
+
+            public int AddPage(float widthPt, float heightPt, string content)
+            {
+                return AddPage(widthPt, heightPt, content, null, -1);
+            }
+
+            // insertAtIndex >= 0 이면 /Pages /Kids 의 지정 위치(예: 0번 앞쪽 목차)에 삽입
+            public int AddPage(float widthPt, float heightPt, string content, List<PdfLinkAnnot> links, int insertAtIndex)
+            {
+                int pageId = WritePageObject(widthPt, heightPt, content, links);
+
+                if (insertAtIndex >= 0 && insertAtIndex <= _pageObjIds.Count)
+                {
+                    _pageObjIds.Insert(insertAtIndex, pageId);
+                }
+                else
+                {
+                    _pageObjIds.Add(pageId);
+                }
+
+                return pageId;
+            }
+
+            private int WritePageObject(float widthPt, float heightPt, string content, List<PdfLinkAnnot> links)
             {
                 byte[] raw = Encoding.ASCII.GetBytes(content);
                 byte[] compressed = ZlibCompress(raw);
@@ -2262,14 +2611,38 @@ namespace OpenConvert
                 int contentId = AllocObjId();
                 WriteStreamObject(contentId, compressed);
 
+                string annotsPart = string.Empty;
+                if (links != null && links.Count > 0)
+                {
+                    StringBuilder ab = new StringBuilder();
+                    ab.Append(" /Annots [ ");
+                    for (int i = 0; i < links.Count; i++)
+                    {
+                        PdfLinkAnnot lnk = links[i];
+                        if (lnk.TargetPageObjId <= 0)
+                        {
+                            continue;
+                        }
+                        int annotId = AllocObjId();
+                        string annotBody = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "<< /Type /Annot /Subtype /Link /Rect [ {0:0.#} {1:0.#} {2:0.#} {3:0.#} ] /Border [ 0 0 0 ] /Dest [ {4} 0 R /XYZ 0 {5:0.#} 0 ] >>",
+                            lnk.X1, lnk.Y1, lnk.X2, lnk.Y2, lnk.TargetPageObjId, lnk.TargetPageHeight);
+                        WriteObject(annotId, annotBody);
+                        ab.Append(annotId.ToString(CultureInfo.InvariantCulture)).Append(" 0 R ");
+                    }
+                    ab.Append(']');
+                    annotsPart = ab.ToString();
+                }
+
                 int pageId = AllocObjId();
                 // 모든 페이지가 단일 공유 /Resources 객체를 참조해 페이지당 오버헤드 제거
                 string pageDict = string.Format(
                     CultureInfo.InvariantCulture,
-                    "<< /Type /Page /Parent {0} 0 R /MediaBox [ 0 0 {1:0.##} {2:0.##} ] /Resources {3} 0 R /Contents {4} 0 R >>",
-                    _pagesId, widthPt, heightPt, _sharedResId, contentId);
+                    "<< /Type /Page /Parent {0} 0 R /MediaBox [ 0 0 {1:0.##} {2:0.##} ] /Resources {3} 0 R /Contents {4} 0 R{5} >>",
+                    _pagesId, widthPt, heightPt, _sharedResId, contentId, annotsPart);
                 WriteObject(pageId, pageDict);
-                _pageObjIds.Add(pageId);
+                return pageId;
             }
 
             private int AllocObjId()
@@ -2467,15 +2840,27 @@ namespace OpenConvert
 
                 for (int i = 0; i < count; i++)
                 {
-                    int pageIdx = Math.Min(_bookmarks[i].PageIndex, _pageObjIds.Count - 1);
-                    int pageObjId = _pageObjIds[pageIdx];
+                    int pageObjId;
+                    float destY = 800f;
+                    if (_bookmarks[i].TargetPageObjId > 0)
+                    {
+                        pageObjId = _bookmarks[i].TargetPageObjId;
+                        destY = _bookmarks[i].TargetPageHeight;
+                    }
+                    else
+                    {
+                        int pageIdx = Math.Min(_bookmarks[i].PageIndex, _pageObjIds.Count - 1);
+                        pageObjId = _pageObjIds[pageIdx];
+                    }
+
                     StringBuilder sb = new StringBuilder();
                     sb.Append("<< /Title <FEFF");
                     AppendUtf16Hex(sb, _bookmarks[i].Title);
                     sb.Append("> /Parent ").Append(rootId.ToString(CultureInfo.InvariantCulture)).Append(" 0 R");
                     if (i > 0) sb.Append(" /Prev ").Append(ids[i - 1].ToString(CultureInfo.InvariantCulture)).Append(" 0 R");
                     if (i + 1 < count) sb.Append(" /Next ").Append(ids[i + 1].ToString(CultureInfo.InvariantCulture)).Append(" 0 R");
-                    sb.Append(" /Dest [ ").Append(pageObjId.ToString(CultureInfo.InvariantCulture)).Append(" 0 R /FitH 800 ] >>");
+                    sb.Append(" /Dest [ ").Append(pageObjId.ToString(CultureInfo.InvariantCulture))
+                        .Append(" 0 R /XYZ 0 ").Append(destY.ToString("0.#", CultureInfo.InvariantCulture)).Append(" 0 ] >>");
                     WriteObject(ids[i], sb.ToString());
                 }
 

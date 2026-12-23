@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "v1.0",
+    [string]$Version = "v2.0",
     [string]$OutDir = "dist"
 )
 
@@ -23,8 +23,42 @@ $Manifest = Join-Path $Root "app.manifest"
 $SymbolPng = Join-Path $Root "assets\openperson-symbol.png"
 $IconPath = Join-Path $TargetDir "openconvert.ico"
 $HeaderSymbolTemp = Join-Path $TargetDir "openperson-symbol-64.png"
+$PdfiumCacheDir = Join-Path $Root "third_party\pdfium"
+$PdfiumDll = Join-Path $PdfiumCacheDir "bin\pdfium.dll"
+$PdfiumGzTemp = Join-Path $TargetDir "pdfium.dll.gz"
+$PdfiumShaTemp = Join-Path $TargetDir "pdfium.sha256.txt"
 
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.IO.Compression
+
+# 빌드 시점에만 공식 Apache-2.0/BSD pdfium.dll(x64) 준비 (런타임 네트워크 호출 0건)
+if (-not (Test-Path $PdfiumDll)) {
+    Write-Host "pdfium.dll(x64) 캐시가 없어 bblanchon/pdfium-binaries 공식 릴리스에서 내려받습니다..."
+    New-Item -ItemType Directory -Path $PdfiumCacheDir -Force | Out-Null
+    $tgzPath = Join-Path $PdfiumCacheDir "pdfium-win-x64.tgz"
+    & curl.exe -fsSL -o $tgzPath "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz"
+    if ($LASTEXITCODE -ne 0) {
+        throw "pdfium-win-x64.tgz 다운로드 실패 (종료 코드: $LASTEXITCODE)"
+    }
+    & tar.exe -xzf $tgzPath -C $PdfiumCacheDir
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $PdfiumDll)) {
+        throw "pdfium.dll 압축 해제 실패"
+    }
+}
+
+$pdfiumHash = (Get-FileHash -Path $PdfiumDll -Algorithm SHA256).Hash.ToUpperInvariant()
+[System.IO.File]::WriteAllText($PdfiumShaTemp, $pdfiumHash, [System.Text.Encoding]::ASCII)
+
+$srcStream = [System.IO.File]::OpenRead($PdfiumDll)
+$dstStream = [System.IO.File]::Create($PdfiumGzTemp)
+$gzStream = New-Object System.IO.Compression.GZipStream($dstStream, [System.IO.Compression.CompressionLevel]::Optimal)
+try {
+    $srcStream.CopyTo($gzStream)
+} finally {
+    $gzStream.Dispose()
+    $dstStream.Dispose()
+    $srcStream.Dispose()
+}
 
 function New-RoundedRectPath([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
     $path = New-Object System.Drawing.Drawing2D.GraphicsPath
@@ -185,7 +219,7 @@ if ($Sources.Count -eq 0) {
 $ArgsList = @(
     "/nologo",
     "/target:winexe",
-    "/platform:anycpu",
+    "/platform:x64",
     "/optimize+",
     "/warn:4",
     "/warnaserror+",
@@ -200,6 +234,8 @@ $ArgsList = @(
     "/reference:System.IO.Compression.FileSystem.dll",
     "/reference:System.Xml.dll",
     "/reference:Microsoft.CSharp.dll",
+    "/resource:$PdfiumGzTemp,OpenConvert.pdfium.dll.gz",
+    "/resource:$PdfiumShaTemp,OpenConvert.pdfium.sha256.txt",
     "/out:$OutExe"
 )
 if (Test-Path $HeaderSymbolTemp) {
@@ -212,6 +248,8 @@ $cscExit = $LASTEXITCODE
 
 Remove-Item $IconPath -ErrorAction SilentlyContinue
 Remove-Item $HeaderSymbolTemp -ErrorAction SilentlyContinue
+Remove-Item $PdfiumGzTemp -ErrorAction SilentlyContinue
+Remove-Item $PdfiumShaTemp -ErrorAction SilentlyContinue
 
 if ($cscExit -ne 0) {
     throw "빌드 실패 (종료 코드: $cscExit)"

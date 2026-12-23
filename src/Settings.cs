@@ -16,7 +16,7 @@ namespace OpenConvert
 
         public AppSettings()
         {
-            Preset = ConversionPreset.Standard;
+            Preset = ConversionPreset.UltraLight;
             IncludeBookmarks = false;
             OverwriteExisting = false;
             UseCustomOutputDir = false;
@@ -82,7 +82,8 @@ namespace OpenConvert
                     string key = line.Substring(0, sep).Trim();
                     string val = line.Substring(sep + 1).Trim();
 
-                    if (string.Equals(key, "Preset", StringComparison.OrdinalIgnoreCase))
+                    // 구버전 Preset=1(표준)이 Word 경량 모드로 오인되지 않도록 Mode 키만 로드
+                    if (string.Equals(key, "Mode", StringComparison.OrdinalIgnoreCase))
                     {
                         int parsed;
                         if (int.TryParse(val, out parsed) && Enum.IsDefined(typeof(ConversionPreset), parsed))
@@ -140,7 +141,7 @@ namespace OpenConvert
                 }
 
                 StringBuilder sb = new StringBuilder();
-                sb.AppendLine("Preset=" + ((int)Preset).ToString());
+                sb.AppendLine("Mode=" + ((int)Preset).ToString());
                 sb.AppendLine("IncludeBookmarks=" + IncludeBookmarks.ToString());
                 sb.AppendLine("OverwriteExisting=" + OverwriteExisting.ToString());
                 sb.AppendLine("UseCustomOutputDir=" + UseCustomOutputDir.ToString());
